@@ -3,7 +3,7 @@ members = [".", "appid_hook"]
 
 [package]
 name = "clemtout-launcher"
-version = "2.1.2"
+version = "2.1.3"
 description = "Clemtout Launcher Modern Rust & React Edition"
 authors = ["ClemtoutLauncher Team"]
 edition = "2024"

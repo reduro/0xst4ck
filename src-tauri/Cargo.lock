@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "clemtout-launcher"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
