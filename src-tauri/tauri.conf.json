@@ -1,49 +1,71 @@
 {
-    "$schema":  "https://schema.tauri.app/config/2",
-    "productName":  "Clemtout Launcher",
-    "version":  "2.1.1",
-    "identifier":  "com.clemtout.launcher",
-    "build":  {
-                  "beforeDevCommand":  "npm run dev",
-                  "devUrl":  "http://localhost:1420",
-                  "beforeBuildCommand":  "npm run build",
-                  "frontendDist":  "../dist"
-              },
-    "app":  {
-                "windows":  [
-                                {
-                                    "label":  "main",
-                                    "title":  "Clemtout Launcher v2.1.1",
-                                    "width":  1280,
-                                    "height":  800,
-                                    "minWidth":  960,
-                                    "minHeight":  640,
-                                    "center":  true,
-                                    "resizable":  true,
-                                    "fullscreen":  false,
-                                    "decorations":  true,
-                                    "visible":  true,
-                                    "focus":  true
-                                }
-                            ],
-                "security":  {
-                                 "csp":  null
-                             }
-            },
-    "bundle":  {
-                   "active":  true,
-                   "targets":  "all",
-                   "icon":  [
-                                "icons/32x32.png",
-                                "icons/128x128.png",
-                                "icons/128x128@2x.png",
-                                "icons/icon.icns",
-                                "icons/icon.ico"
-                            ],
-                   "windows":  {
-                                   "nsis":  {
-                                                "installerIcon":  "icons/icon.ico"
-                                            }
-                               }
-               }
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Clemtout Launcher",
+  "version": "2.1.2",
+  "identifier": "com.clemtout.launcher",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Clemtout Launcher",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": false,
+        "visible": false,
+        "focus": true,
+        "shadow": true,
+        "backgroundColor": "#0b0d12"
+      },
+      {
+        "label": "splashscreen",
+        "url": "splashscreen.html",
+        "title": "Clemtout Launcher",
+        "width": 500,
+        "height": 340,
+        "center": true,
+        "resizable": false,
+        "decorations": false,
+        "shadow": true,
+        "skipTaskbar": false,
+        "alwaysOnTop": false,
+        "focus": true,
+        "visible": true,
+        "backgroundColor": "#111214"
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$DATA/clemtoutlauncher/banners/**"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
 }

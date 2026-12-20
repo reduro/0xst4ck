@@ -65,7 +65,11 @@ pub struct Settings {
     pub github_repo: String,
     #[serde(default)]
     pub discord_client_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub db_contribute_enabled: bool,
 }
+
+pub const DB_BACKEND_URL: &str = "https://db.clemtoutlauncher.workers.dev";
 
 fn default_lang() -> String {
     "fr".to_string()
@@ -94,6 +98,7 @@ impl Default for Settings {
             auto_copy_hooks: true,
             github_repo: "reduro/0xst4ck".to_string(),
             discord_client_id: None,
+            db_contribute_enabled: true,
         }
     }
 }

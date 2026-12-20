@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
@@ -91,18 +95,10 @@ pub fn steam_overlay_dll(target_exe: &Path) -> Option<PathBuf> {
 
 /// Returns the path to our appid_hook.dll (patches SteamAPI_RestartAppIfNecessary
 /// so the game can't bounce itself back to its real appid via Steam).
+/// Extracted from the embedded bytes at first call, never dropped next to the game.
 pub fn appid_hook_dll() -> Option<PathBuf> {
-    let tools = crate::loader::get_tools_dir();
-    let candidates = [
-        tools.join("appid_hook").join("appid_hook.dll"),
-        tools.join("appid_hook.dll"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
-        }
-    }
-    None
+    let p = crate::embedded::appid_hook_dll_path();
+    if p.exists() { Some(p) } else { None }
 }
 
 pub fn launch_with_overlay(
@@ -110,6 +106,7 @@ pub fn launch_with_overlay(
     args: &str,
     working_dir: &str,
     env_vars: &[(&str, &str)],
+    extra_dlls: &[PathBuf],
 ) -> Result<SpawnedProcess, String> {
     let path = Path::new(exe_path);
     let cmdline = if args.trim().is_empty() {
@@ -158,17 +155,31 @@ pub fn launch_with_overlay(
         return Err(format!("CreateProcessW: {:?}", create_result.err()));
     }
 
+    let is_64 = is_pe_64bit(path).unwrap_or(true);
+
     // 1. Inject Steam Overlay DLL BEFORE resuming the process!
     // Must be injected while suspended so it hooks DirectX / Vulkan before the game creates its device/swapchain.
     if let Some(overlay) = steam_overlay_dll(path) {
-        if let Err(e) = unsafe { inject_dll_path(pi.hProcess, &overlay) } {
+        if let Err(e) = unsafe { inject_dll_with_arch(pi.hProcess, &overlay, is_64) } {
             eprintln!("[overlay] gameoverlayrenderer injection: {}", e);
         }
     }
+    // 2. Inject appid hook on 64-bit targets (32-bit uses ClemtoutHook32 directly)
+    if is_64 {
+        if let Some(hook) = appid_hook_dll() {
+            let _ = unsafe { inject_dll_with_arch(pi.hProcess, &hook, true) };
+        }
+    }
 
-    // 2. Inject appid hook (locks AppID to 480 & disables app restarts)
-    if let Some(hook) = appid_hook_dll() {
-        let _ = unsafe { inject_dll_path(pi.hProcess, &hook) };
+    // 2b. Inject any caller-requested DLLs (ClemtoutHook.dll / ClemtoutHook32.dll)
+    // These replace the old game-dir file drops: the DLL lives in the launcher's
+    // runtime folder and gets LoadLibrary'd from there via a remote thread.
+    for dll in extra_dlls {
+        if dll.exists() {
+            if let Err(e) = unsafe { inject_dll_with_arch(pi.hProcess, dll, is_64) } {
+                eprintln!("[overlay] extra DLL inject {:?} failed: {}", dll, e);
+            }
+        }
     }
 
     // 3. Resume the main thread so the game begins execution with all hooks in place!
@@ -183,7 +194,104 @@ pub fn launch_with_overlay(
     })
 }
 
-unsafe fn inject_dll_path(h_process: HANDLE, dll_path: &Path) -> Result<(), String> {
+fn pe32_export_rva(path: &Path, func_name: &[u8]) -> Option<u32> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 0x40 || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(data[0x3C..0x40].try_into().ok()?) as usize;
+    let opt_off = e_lfanew.checked_add(24)?;
+    if data.get(opt_off..opt_off + 2) != Some(&[0x0B, 0x01]) {
+        return None;
+    }
+    let num_sec = u16::from_le_bytes(data.get(e_lfanew + 6..e_lfanew + 8)?.try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(data.get(e_lfanew + 20..e_lfanew + 22)?.try_into().ok()?) as usize;
+    let sec_off = opt_off.checked_add(opt_size)?;
+
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for i in 0..num_sec {
+            let s = sec_off + i * 40;
+            let vsz = u32::from_le_bytes(data.get(s + 8..s + 12)?.try_into().ok()?);
+            let va = u32::from_le_bytes(data.get(s + 12..s + 16)?.try_into().ok()?);
+            let rsz = u32::from_le_bytes(data.get(s + 16..s + 20)?.try_into().ok()?);
+            let rptr = u32::from_le_bytes(data.get(s + 20..s + 24)?.try_into().ok()?);
+            let span = vsz.max(rsz);
+            if rva >= va && rva < va.saturating_add(span) {
+                return Some((rptr + (rva - va)) as usize);
+            }
+        }
+        None
+    };
+
+    let exp_rva = u32::from_le_bytes(data.get(opt_off + 96..opt_off + 100)?.try_into().ok()?);
+    let exp_off = rva_to_off(exp_rva)?;
+    let num_names = u32::from_le_bytes(data.get(exp_off + 24..exp_off + 28)?.try_into().ok()?);
+    let funcs_off = rva_to_off(u32::from_le_bytes(data.get(exp_off + 28..exp_off + 32)?.try_into().ok()?))?;
+    let names_off = rva_to_off(u32::from_le_bytes(data.get(exp_off + 32..exp_off + 36)?.try_into().ok()?))?;
+    let ords_off = rva_to_off(u32::from_le_bytes(data.get(exp_off + 36..exp_off + 40)?.try_into().ok()?))?;
+
+    for i in 0..num_names as usize {
+        let name_rva = u32::from_le_bytes(data.get(names_off + i * 4..names_off + i * 4 + 4)?.try_into().ok()?);
+        let name_off = rva_to_off(name_rva)?;
+        let tail = data.get(name_off..)?;
+        let end = tail.iter().position(|&b| b == 0)?;
+        if &tail[..end] == func_name {
+            let ord = u16::from_le_bytes(data.get(ords_off + i * 2..ords_off + i * 2 + 2)?.try_into().ok()?) as usize;
+            let fn_rva = u32::from_le_bytes(data.get(funcs_off + ord * 4..funcs_off + ord * 4 + 4)?.try_into().ok()?);
+            return Some(fn_rva);
+        }
+    }
+    None
+}
+
+unsafe fn find_wow64_kernel32_base() -> Option<usize> {
+    unsafe {
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = None;
+    if Process32FirstW(snap, &mut pe).is_ok() {
+        loop {
+            if let Ok(msnap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pe.th32ProcessID) {
+                let mut me = MODULEENTRY32W {
+                    dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if Module32FirstW(msnap, &mut me).is_ok() {
+                    loop {
+                        let mod_name = String::from_utf16_lossy(
+                            &me.szModule[..me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len())]
+                        ).to_lowercase();
+                        let exe_path = String::from_utf16_lossy(
+                            &me.szExePath[..me.szExePath.iter().position(|&c| c == 0).unwrap_or(me.szExePath.len())]
+                        ).to_lowercase();
+                        if mod_name == "kernel32.dll"
+                            && exe_path.contains("syswow64")
+                            && (me.modBaseAddr as usize) <= 0xFFFF_FFFF
+                        {
+                            found = Some(me.modBaseAddr as usize);
+                            break;
+                        }
+                        if Module32NextW(msnap, &mut me).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(msnap);
+            }
+            if found.is_some() || Process32NextW(snap, &mut pe).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = CloseHandle(snap);
+    found
+    }
+}
+
+pub(crate) unsafe fn inject_dll_with_arch(h_process: HANDLE, dll_path: &Path, is_64: bool) -> Result<(), String> {
     unsafe {
         let wide_path: Vec<u16> = dll_path
             .to_string_lossy()
@@ -215,16 +323,25 @@ unsafe fn inject_dll_path(h_process: HANDLE, dll_path: &Path) -> Result<(), Stri
             return Err("WriteProcessMemory failed".into());
         }
 
-        let k32 = {
-            let w: Vec<u16> = "kernel32.dll".encode_utf16().chain(std::iter::once(0)).collect();
-            GetModuleHandleW(PCWSTR(w.as_ptr())).map_err(|e| format!("GetModuleHandleW: {}", e))?
-        };
-        let load_lib = {
-            let name = b"LoadLibraryW\0";
-            GetProcAddress(k32, PCSTR(name.as_ptr())).ok_or("LoadLibraryW not found")?
+        let load_lib_addr: usize = if is_64 {
+            let k32 = {
+                let w: Vec<u16> = "kernel32.dll".encode_utf16().chain(std::iter::once(0)).collect();
+                GetModuleHandleW(PCWSTR(w.as_ptr())).map_err(|e| format!("GetModuleHandleW: {}", e))?
+            };
+            let load_lib = {
+                let name = b"LoadLibraryW\0";
+                GetProcAddress(k32, PCSTR(name.as_ptr())).ok_or("LoadLibraryW not found")?
+            };
+            load_lib as usize
+        } else {
+            let rva = pe32_export_rva(Path::new(r"C:\Windows\SysWOW64\kernel32.dll"), b"LoadLibraryW")
+                .ok_or("SysWOW64 kernel32.dll LoadLibraryW export RVA not found")?;
+            let base = find_wow64_kernel32_base()
+                .ok_or("No running WoW64 process found to resolve 32-bit kernel32.dll base")?;
+            base + rva as usize
         };
 
-        let start_routine: LPTHREAD_START_ROUTINE = Some(std::mem::transmute(load_lib));
+        let start_routine: LPTHREAD_START_ROUTINE = Some(std::mem::transmute(load_lib_addr));
 
         let h_thread = CreateRemoteThread(
             h_process,

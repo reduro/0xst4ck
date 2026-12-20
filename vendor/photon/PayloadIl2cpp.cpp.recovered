@@ -1,0 +1,2130 @@
+import os, argparse, requests, uuid, subprocess, webbrowser
+import tkinter as tk
+from tkinter import simpledialog, messagebox
+
+##########################
+
+rlpath = 'C:\\Epic Games\\rocketleague\\Binaries\\Win64\\RocketLeague.exe'
+envfile = '.epicenv'
+
+# Configure this if you want to proxy the traffic
+#proxy = {'http': '127.0.0.1:8888', 'https': '127.0.0.1:8888'}
+#verify = False
+proxy = {}
+verify = True
+
+##########################
+
+class MyDialog(simpledialog.Dialog):
+	def body(self, master):
+		tk.Label(master, text="Enter authorization code:", anchor="w").pack(fill="x")
+		self.text = tk.Text(master, width=40, height=1)
+		self.text.pack()
+		return self.text
+
+	def buttonbox(self):
+		box = tk.Frame(self)
+		tk.Button(box, text="OK", width=10, command=self.ok, default=tk.ACTIVE)\
+			.pack(side=tk.LEFT, padx=5, pady=5)
+		box.pack()
+
+	def apply(self):
+		self.result = self.text.get("1.0", "end-1c")
+
+
+def get_authorization_code():
+	webbrowser.open('https://www.epicgames.com/id/login?redirectUrl=https%3A//www.epicgames.com/id/api/redirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode%26prompt%3Dlogin%26', new=0, autoraise=True)
+	root = tk.Tk()
+	root.withdraw()
+	dlg = MyDialog(root, title="Enter authorization code")
+	code = dlg.result
+	root.destroy()
+	return code.strip()
+
+##########################
+
+# Perform an API request using the Epic Launcher authorization credentials
+def api_request(method='post', path='/oauth/token', data='', auth='basic MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2M3Mzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y='):
+	epic_api_url = 'https://account-public-service-prod.ak.epicgames.com/account/api'
+
+	if method == 'post':
+		req = requests.post(epic_api_url + path, headers={
+			'Accept': '*/*',
+			'Accept-Encoding': 'deflate, gzip',
+			'X-Epic-Correlation-ID': 'UE4-5dea7166457d308530e85a9b3333ff78-C9AD1AA540580FDB3CCEA5B0A22B3218-' + str(uuid.uuid4()).replace('-', '').upper(),
+			'User-Agent': 'UELauncher/16.12.1-36115220+++Portal+Release-Live Windows/10.0.22631.1.768.64bit',
+			'Content-Type': 'application/x-www-form-urlencoded',
+			'Authorization': auth
+		}, data=data, proxies=proxy, verify=verify)
+	elif method == 'get':
+		req = requests.get(epic_api_url + path, headers={
+			'Accept': '*/*',
+			'Accept-Encoding': 'deflate, gzip',
+			'X-Epic-Correlation-ID': 'UE4-5dea7166457d308530e85a9b3333ff78-C9AD1AA540580FDB3CCEA5B0A22B3218-' + str(uuid.uuid4()).replace('-', '').upper(),
+			'User-Agent': 'UELauncher/16.12.1-36115220+++Portal+Release-Live Windows/10.0.22631.1.768.64bit',
+			'Authorization': auth
+		}, proxies=proxy, verify=verify)
+
+	return req
+
+##########################
+
+# Step 1 (browser) - GET https://www.epicgames.com/id/api/redirect?clientId=34a02cf8f4414e29b15921876da36f9a&responseType=code&prompt=login&
+# Step 2 (get auth & refresh codes) - POST https://account-public-service-prod.ak.epicgames.com/account/api/oauth/token - grant_type=authorization_code&code=<code>
+# Step 3 (convert refresh code to eg1 refresh & access token) - POST https://account-public-service-prod.ak.epicgames.com/account/api/oauth/token - grant_type=refresh_token&refresh_token=<refresh>&token_type=eg1
+# Step 4 (use access token to get an exchange code) - GET https://account-public-service-prod.ak.epicgames.com/account/api/oauth/exchange - Authorization: bearer <access_token>
+# Step 5 (launch game with -AUTH_PASSWORD=<exchangecode>)
+
+if __name__ == '__main__':
+	parser = argparse.ArgumentParser()
+	parser.add_argument('-f', '--envfile', type=str, default=envfile, help='Credential environment file where your auth code or refresh token is store, which must be in the same directory as this script')
+	parser.add_argument('-p', '--rlpath', type=str, default=rlpath, help='Path to your Rocket League executable')
+	args = parser.parse_args()
+	envfile = args.envfile
+	rlpath = args.rlpath
+
+	epicenv = ''
+
+	# Get existing auth code or refresh token, or if none then open a browser to login and retrieve an auth code
+	try:
+		with open(f'{os.getcwd()}\\{envfile}', 'r') as f:
+			epicenv = f.read().strip()
+	except FileNotFoundError as e:
+		messagebox.showwarning('File not found', f'Could not find {os.getcwd()}\\{envfile}\r\n\r\n!!!!\r\n\r\nWe will now open a new browser window...please login and then copy your authorization code!')
+		epicenv = get_authorization_code()
+		if len(epicenv) == 32:
+			with open(f'{os.getcwd()}\\{envfile}', 'w') as f:
+				f.write(epicenv)
+		else:
+			messagebox.showerror('Invalid authorization code', 'Invalid authorization code, please run the script again and provide the correct code')
+			exit()
+
+	auth_code = ''
+	refresh_token = ''
+	if len(epicenv) == 0:
+		messagebox.showerror('Invalid file', f'Your {os.getcwd()}\\{envfile} file does not contain anything! Please make sure this file exists and contains your authorization code!')
+		exit()
+	elif len(epicenv) == 32:
+		auth_code = epicenv
+	else:
+		refresh_token = epicenv
+
+	# If we only have an auth code let's convert it to an initial generic refresh code
+	if auth_code:
+		req = api_request(method='post', path='/oauth/token', data='grant_type=authorization_code&code=' + auth_code)
+		refresh_token = req.json()['refresh_token']
+
+	# Get a new eg1 access token and refresh code
+	req = api_request(method='post', path='/oauth/token', data='grant_type=refresh_token&refresh_token=' + refresh_token + '&token_type=eg1')
+
+	response = req.json()
+	if 'errorMessage' in response:
+		messagebox.showerror(response['errorCode'], response['errorMessage'])
+		exit()
+
+	access_token = response['access_token']
+	refresh_token = response['refresh_token']
+	account_id = response['account_id']
+
+	# Save our refresh code for next time
+	with open(f'{os.getcwd()}\\{envfile}', 'w') as f:
+		f.write(refresh_token)
+
+	# Exchange our access token for a launcher code
+	req = api_request(method='get', path='/oauth/exchange', auth='bearer ' + access_token)
+
+	response = req.json()
+	if 'errorMessage' in response:
+		messagebox.showerror(response['errorCode'], response['errorMessage'])
+		exit()
+
+	code = response['code']
+
+	# Launch the game using our launcher exchange code!
+	subprocess.Popen([rlpath, '-AUTH_LOGIN=unused', '-AUTH_PASSWORD=' + code, '-AUTH_TYPE=exchangecode', '-epicapp=Sugar', '-epicenv=Prod', '-EpicPortal', '-epicusername=""', '-epicuserid=' + account_id])
+
+        if (SC) DoResume(SC, T, 0, true, Err);
+
+        lua_settop(T, 0);
+        lua_settop(L, OrigTop);
+        return;
+    }
+
+    // 5. Capabilities sur tous les protos du chunk
+    if (Closure* Cl = clvalue(luaA_toobject(T, -1)))
+        if (Cl->l.p)
+            ContextManager->SetProtoCapabilities(Cl->l.p, &MaxCapabilities);
+
+    // 6. Épingler le thread dans le registre (anti-GC)
+    lua_pushthread(T);
+    const int ThreadRef = lua_ref(T, -1);
+    lua_pop(T, 1);
+
+    const uintptr_t SC = GetSCFromState(L);
+    if (!SC) {
+        lua_unref(T, ThreadRef);
+        lua_settop(T, 0);
+        lua_settop(L, OrigTop);
+        return;
+    }
+
+    const uintptr_t DM = *reinterpret_cast<uintptr_t*>(SC + Ext::Instance::Parent);
+    if (!DM) {
+        lua_unref(T, ThreadRef);
+        lua_settop(T, 0);
+        lua_settop(L, OrigTop);
+        return;
+    }
+
+    // 7. Résumer — ResumeProtected isolé pour permettre __try
+    LiveLuaRef Obj{}; Obj.L = T;
+    LiveLuaRef* Ref = &Obj;
+    YieldState  YS{};
+
+    auto* fn = reinterpret_cast<ScriptContextResume_t>(Int::ScriptContextResume());
+    const int Res = ResumeProtected(fn, SC + Int::ResumeFacet, &YS, &Ref);
+
+    if (Res == -1) {
+        RblxPrint(3, "ScriptContextResume a crashé (SEH)");
+        lua_unref(T, ThreadRef);
+        lua_settop(T, 0);
+        lua_settop(L, OrigTop);
+        return;
+    }
+
+    if (Res == 2) {
+        const char* Err = luaL_checklstring(T, -1, nullptr);
+        RblxPrint(3, "%s", Err ? Err : "execution failed");
+        lua_settop(T, 0);
+        lua_unref(T, ThreadRef);
+        lua_settop(L, OrigTop);
+        return;
+    }
+
+    lua_unref(T, ThreadRef);
+    lua_settop(T, 0);
+    lua_settop(L, OrigTop);
+}
+
+            return b
+
+        self.inject_btn  = btn(btn_frame, "💉  Injecter",  self._inject)
+        self.execute_btn = btn(btn_frame, "▶  Exécuter",   self._execute)
+        self.clear_btn   = btn(btn_frame, "🗑  Effacer",    self._clear_editor, color="#2a2a35")
+
+        # ── Colonne droite : logs ──────────────────────────────────────────────
+        right = tk.Frame(paned, bg=DARK)
+        paned.add(right, minsize=320)
+
+        log_header = tk.Frame(right, bg=DARK)
+        log_header.pack(fill="x", padx=12, pady=(10, 2))
+        tk.Label(log_header, text="Logs DLL", font=("Consolas", 10),
+                 fg=MUTED, bg=DARK).pack(side="left")
+        tk.Button(log_header, text="Effacer logs", font=("Consolas", 9),
+                  bg="#2a2a35", fg=MUTED, relief="flat", bd=0,
+                  padx=8, pady=3, cursor="hand2",
+                  command=self._clear_logs).pack(side="right")
+
+        self.log_box = scrolledtext.ScrolledText(
+            right,
+            font=("Consolas", 10),
+            bg="#080810",
+            fg="#a0f0a0",
+            insertbackground="#a0f0a0",
+            relief="flat",
+            bd=0,
+            state="disabled",
+            wrap="word",
+            padx=10,
+            pady=8,
+        )
+        self.log_box.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        # Tags couleur pour les logs
+        self.log_box.tag_config("err",  foreground="#f87171")
+        self.log_box.tag_config("ok",   foreground="#4ade80")
+        self.log_box.tag_config("info", foreground="#a0f0a0")
+        self.log_box.tag_config("ts",   foreground="#7c6dfa")
+
+    # ── Actions ───────────────────────────────────────────────────────────────
+    def _inject(self):
+        self._log("Recherche de Roblox...", "info")
+        pid = get_roblox_pid()
+        if not pid:
+            self._log("✗ RobloxPlayerBeta.exe non trouvé — ouvre Roblox d'abord", "err")
+            return
+
+        self._log(f"Roblox trouvé : PID {pid}", "ok")
+        self._log(f"DLL : {DLL_PATH}", "info")
+
+        if not os.path.exists(DLL_PATH):
+            self._log("✗ DLL non trouvée — compile d'abord avec build.bat", "err")
+            return
+
+        ok, msg = inject_dll(pid, DLL_PATH)
+        if ok:
+            self._injected = True
+            self.status_lbl.config(text="● Injecté", fg="#4ade80")
+            self._log(f"✓ {msg}", "ok")
+            self._log("En attente d'initialisation de la DLL...", "info")
+        while (pImport->Name) {
+            HMODULE hMod = pLoadLibraryA(reinterpret_cast<char*>(pBase + pImport->Name));
+            auto* pOT = reinterpret_cast<IMAGE_THUNK_DATA*>(pBase + (pImport->OriginalFirstThunk ? pImport->OriginalFirstThunk : pImport->FirstThunk));
+            auto* pT  = reinterpret_cast<IMAGE_THUNK_DATA*>(pBase + pImport->FirstThunk);
+            while (pOT->u1.AddressOfData) {
+                if (IMAGE_SNAP_BY_ORDINAL(pOT->u1.Ordinal))
+                    pT->u1.Function = reinterpret_cast<uintptr_t>(pGetProcAddress(hMod, reinterpret_cast<char*>(pOT->u1.Ordinal & 0xFFFF)));
+                else {
+                    auto* pIBN = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(pBase + pOT->u1.AddressOfData);
+                    pT->u1.Function = reinterpret_cast<uintptr_t>(pGetProcAddress(hMod, pIBN->Name));
+                }
+                ++pOT; ++pT;
+            }
+            ++pImport;
+        }
+    }
+    if (pData->DllMainAddr) {
+        auto fn = reinterpret_cast<BOOL(WINAPI*)(HMODULE, DWORD, LPVOID)>(pData->DllMainAddr);
+        fn(reinterpret_cast<HMODULE>(pBase), DLL_PROCESS_ATTACH, nullptr);
+    }
+    return 0;
+}
+#pragma optimize("", on)
+#pragma runtime_checks("", restore)
+static void MapShellcodeEnd() {}
+
+// ─── Main ─────────────────────────────────────────────────────────────────────
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        printf("Usage: KernelLoader.exe <PID> <dll_path>\n");
+        return 1;
+    }
+
+    DWORD TargetPID = static_cast<DWORD>(atoi(argv[1]));
+    const char* DllPath = argv[2];
+
+    // 1. Copier RTCore64.sys dans Temp
+    printf("[*] Copie de rtkio64.sys...\n");
+    const char* srcBin = "C:\\Users\\clemc\\Downloads\\drivers\\drivers\\drivers\\7aa34cd9ea5649c24a814e292b270b6f.bin";
+    if (!CopyFileA(srcBin, g_DriverPath, FALSE)) {
+        printf("[-] Impossible de copier rtkio64.sys (erreur %u)\n", GetLastError());
+    def _start_log_watcher(self):
+        def watch():
+            while True:
+                try:
+
+    // 2. Charger le driver
+    printf("[*] Chargement du driver (nécessite admin + boot sans DSE ou test signing)...\n");
+    if (!LoadDriver(g_DriverPath)) {
+        printf("[-] Impossible de charger RTCore64.sys (erreur %u)\n", GetLastError());
+        printf("    -> Active le test signing : bcdedit /set testsigning on  puis redémarre\n");
+        printf("    -> Ou utilise : DriverSignatureEnforcement bypass\n");
+        return 1;
+    }
+    printf("[+] Driver chargé\n");
+
+    // 3. Ouvrir le device
+    Sleep(500);
+    g_DevHandle = CreateFileW(RTKIO_DEVICE, GENERIC_READ | GENERIC_WRITE,
+                              0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (g_DevHandle == INVALID_HANDLE_VALUE) {
+        printf("[-] Impossible d'ouvrir rtkio64 device (erreur %u)\n", GetLastError());
+        UnloadDriver();
+        return 1;
+    }
+    printf("[+] Device rtkio64 ouvert\n");
+
+    // 4. Obtenir kernel base + PsInitialSystemProcess
+    DWORD64 KernelBase = GetKernelBase();
+    if (!KernelBase) {
+        printf("[-] Impossible d'obtenir la base du kernel\n");
+        CloseHandle(g_DevHandle);
+        UnloadDriver();
+        return 1;
+    }
+    printf("[+] Kernel base : 0x%llX\n", KernelBase);
+
+    // Lire PsInitialSystemProcess via NtQuerySystemInformation (offset dans ntoskrnl)
+    // On utilise une approche plus simple : on lit le token du process System (PID 4)
+    // via le device handle puis on cherche notre EPROCESS
+
+    // Obtenir NtQuerySystemInformation pour le EPROCESS du System process
+    auto pNtQSI = reinterpret_cast<NtQSI_t>(
+        GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation"));
+
+    // SystemHandleInformation pour trouver l'adresse de notre EPROCESS
+    // (méthode alternative sans PsInitialSystemProcess hardcodé)
+    
+    // On cherche via SystemHandleInformation le handle de l'objet System (PID=4)
+    struct SYSTEM_HANDLE {
+        ULONG  ProcessId;
+        BYTE   ObjectTypeIndex;
+        BYTE   Flags;
+        USHORT Handle;
+        PVOID  Object;
+        ACCESS_MASK AccessMask;
+    };
+    struct SYSTEM_HANDLE_INFORMATION {
+        ULONG         NumberOfHandles;
+        SYSTEM_HANDLE Handles[1];
+    };
+
+    DWORD64 SystemEPROCESS  = 0;
+    DWORD64 CurrentEPROCESS = 0;
+
+    // Méthode : ouvrir un handle sur le process System(PID 4) et obtenir son EPROCESS
+    HANDLE hSystem = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, 4);
+    if (hSystem) {
+        ULONG needed = 0;
+        pNtQSI(0x10, nullptr, 0, &needed);
+        needed += 0x10000;
+        auto* pSHI = reinterpret_cast<SYSTEM_HANDLE_INFORMATION*>(new BYTE[needed]);
+        if (pNtQSI(0x10, pSHI, needed, &needed) == 0) {
+            USHORT OurHandle = static_cast<USHORT>(reinterpret_cast<uintptr_t>(hSystem) & 0xFFFF);
+            DWORD  OurPID    = GetCurrentProcessId();
+            for (ULONG i = 0; i < pSHI->NumberOfHandles; ++i) {
+                auto& H = pSHI->Handles[i];
+                if (H.ProcessId == OurPID && H.Handle == OurHandle) {
+                    SystemEPROCESS = reinterpret_cast<DWORD64>(H.Object);
+                    printf("[+] System EPROCESS : 0x%llX\n", SystemEPROCESS);
+                    break;
+                }
+            }
+        }
+        delete[] reinterpret_cast<BYTE*>(pSHI);
+        CloseHandle(hSystem);
+    }
+
+    if (!SystemEPROCESS) {
+        printf("[-] Impossible de trouver System EPROCESS\n");
+        CloseHandle(g_DevHandle);
+        UnloadDriver();
+        return 1;
+    }
+
+    // 5. Trouver l'EPROCESS de Roblox
+    CurrentEPROCESS = FindEPROCESS(TargetPID, SystemEPROCESS);
+    if (!CurrentEPROCESS) {
+        printf("[-] EPROCESS de Roblox (PID %u) introuvable\n", TargetPID);
+        CloseHandle(g_DevHandle);
+        UnloadDriver();
+        return 1;
+    }
+    printf("[+] Roblox EPROCESS : 0x%llX\n", CurrentEPROCESS);
+
+    // 6. Token steal : on devient SYSTEM pour pouvoir écrire librement
+    DWORD64 OurEPROCESS = FindEPROCESS(GetCurrentProcessId(), SystemEPROCESS);
+    if (OurEPROCESS && StealSystemToken(SystemEPROCESS, OurEPROCESS)) {
+        printf("[+] Token SYSTEM obtenu\n");
+    }
+
+
+    HANDLE hRoblox = OpenProcess(PROCESS_ALL_ACCESS, FALSE, TargetPID);
+    if (!hRoblox) {
+        printf("[-] OpenProcess Roblox échoué (erreur %u)\n", GetLastError());
+        delete[] pDllData;
+        CloseHandle(g_DevHandle);
+        UnloadDriver();
+        return 1;
+    }
+
+                        return entry.DllBase;
+                    }
+                }
+            }
+            if (!fallback) fallback = entry.DllBase;
+        }
+        current = entry.InLoadOrder.Flink;
+    }
+
+    if (fallback) Log("SHIFT", "Fallback stomp DLL at 0x%p", fallback);
+    return fallback;
+}
+
+static bool GetRemoteTextSection(HANDLE hProc, PVOID dllBase,
+                                  PVOID* secBase, SIZE_T* secSize) {
+    IMAGE_DOS_HEADER dos{};
+    SIZE_T rw;
+    syscall::NtReadVirtualMemory(hProc, dllBase, &dos, sizeof(dos), &rw);
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE) return false;
+
+    IMAGE_NT_HEADERS64 nt{};
+    PVOID ntAddr = (uint8_t*)dllBase + dos.e_lfanew;
+    syscall::NtReadVirtualMemory(hProc, ntAddr, &nt, sizeof(nt), &rw);
+    if (nt.Signature != IMAGE_NT_SIGNATURE) return false;
+
+    WORD numSec = nt.FileHeader.NumberOfSections;
+    auto* secs = (IMAGE_SECTION_HEADER*)malloc(numSec * sizeof(IMAGE_SECTION_HEADER));
+    PVOID secAddr = (uint8_t*)ntAddr + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+    syscall::NtReadVirtualMemory(hProc, secAddr, secs, numSec * sizeof(IMAGE_SECTION_HEADER), &rw);
+
+    bool found = false;
+    for (WORD i = 0; i < numSec; i++) {
+        if (_stricmp((char*)secs[i].Name, ".text") == 0) {
+            *secBase = (uint8_t*)dllBase + secs[i].VirtualAddress;
+            *secSize = secs[i].Misc.VirtualSize;
+            found = true;
+            break;
+        }
+    }
+    free(secs);
+    return found;
+}
+
+
+static void BuildBootstrapShellcode(uint8_t* sc, void* dllBase, void* entry, void* flagAddr) {
+    uint64_t b = (uint64_t)dllBase;
+    uint64_t e = (uint64_t)entry;
+    uint64_t f = (uint64_t)flagAddr;
+    
+    uint8_t code[] = {
+        0x55, 0x53, 0x56, 0x57,                                 // push rbp,rbx,rsi,rdi
+        0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57,             // push r12-r15
+        0x48,0x83,0xEC,0x28,                                    // sub rsp, 0x28
+        
+        // Call DllMain(base, DLL_PROCESS_ATTACH, NULL)
+        0x48,0xB9,0,0,0,0,0,0,0,0,                              // 16: mov rcx, dllBase (imm at 18)
+        0xBA,0x01,0x00,0x00,0x00,                               // 26: mov edx, 1
+        0x4D,0x31,0xC0,                                         // 31: xor r8, r8
+        0x48,0xB8,0,0,0,0,0,0,0,0,                              // 34: mov rax, entry (imm at 36)
+        0xFF,0xD0,                                              // 44: call rax
+        
+        // Set completion flag = 1
+        0x48,0xB9,0,0,0,0,0,0,0,0,                              // 46: mov rcx, flagAddr (imm at 48)
+        0xC7,0x01,0x01,0x00,0x00,0x00,                          // 56: mov dword [rcx], 1
+        
+        // Return
+        0x48,0x83,0xC4,0x28,                                    // 62: add rsp, 0x28
+        0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C,             // 66: pop r15-r12
+        0x5F, 0x5E, 0x5B, 0x5D,                                 // 74: pop rdi,rsi,rbx,rbp
+        0xC3                                                    // 78: ret
+    };
+    
+    memcpy(sc, code, sizeof(code));
+    memcpy(sc + 18, &b, 8);    // dllBase
+    memcpy(sc + 36, &e, 8);    // entry
+    memcpy(sc + 48, &f, 8);    // flagAddr
+}
+
+static HANDLE FindIoCompletion(HANDLE hProc, DWORD pid) {
+    ULONG sz = 4 * 1024 * 1024;
+    auto buf = (uint8_t*)malloc(sz);
+    ULONG need;
+    NTSTATUS st;
+    for (int i = 0; i < 5; i++) {
+        st = syscall::NtQuerySystemInformation(SystemHandleInfo, buf, sz, &need);
+        if (st == STATUS_INFO_MISMATCH) { sz = need + 1024*1024; free(buf); buf = (uint8_t*)malloc(sz); }
+        else break;
+    }
+    if (!NT_SUCCESS(st)) { free(buf); return nullptr; }
+
+    auto info = (SYS_HANDLE_INFO*)buf;
+    HANDLE result = nullptr;
+    for (ULONG i = 0; i < info->Count && !result; i++) {
+        if (info->Handles[i].Pid != pid) continue;
+        HANDLE dup = 0;
+        st = syscall::NtDuplicateObject(hProc, (HANDLE)(uintptr_t)info->Handles[i].Handle,
+            NtCurrentProcess(), &dup, 0, 0, DUPLICATE_SAME_ACCESS);
+        if (!NT_SUCCESS(st) || !dup) continue;
+        alignas(16) uint8_t tb[512]{};
+        ULONG rl = 0;
+        st = syscall::NtQueryObject(dup, ObjectTypeInfo, tb, sizeof(tb), &rl);
+        if (NT_SUCCESS(st)) {
+            auto ti = (OBJ_TYPE_INFO*)tb;
+            if (ti->Len >= 24 && ti->Buf && wcsncmp(ti->Buf, L"IoCompletion", 12) == 0) {
+                result = dup;
+                Log("POOL", "Found IoCompletion: handle 0x%X", info->Handles[i].Handle);
+                break;
+            }
+        }
+        syscall::NtClose(dup);
+    }
+    free(buf);
+    return result;
+}
+
+int main(int argc, char* argv[]) {
+    printf("=== DLL Injector ===\n\n");
+    if (argc < 2) {
+        printf("Usage: %s <payload.dll> [pid|name]\n", argv[0]);
+        printf("Example: %s payload3.dll RobloxPlayerBeta.exe\n", argv[0]);
+        return 1;
+    }
+
+    DWORD pid = 0;
+    if (argc >= 3) {
+        pid = atoi(argv[2]);
+        if (!pid) {
+            WCHAR w[256]; MultiByteToWideChar(CP_ACP, 0, argv[2], -1, w, 256);
+            pid = FindPid(w);
+        }
+    } else {
+        pid = FindPid(L"RobloxPlayerBeta.exe");
+    }
+    if (!pid) { Log("ERR", "Process not found"); return 1; }
+    Log("INIT", "PID: %u", pid);
+
+    if (!SyscallResolver::Initialize()) { Log("ERR", "Syscall init failed"); return 1; }
+    Log("INIT", "Syscalls ready (ETW patched, HWBPs cleared)");
+
+    FILE* f = fopen(argv[1], "rb");
+    if (!f) { Log("ERR", "Can't open %s", argv[1]); return 1; }
+    fseek(f, 0, SEEK_END); size_t rawSz = ftell(f); fseek(f, 0, SEEK_SET);
+    auto raw = new uint8_t[rawSz]; fread(raw, 1, rawSz, f); fclose(f);
+
+    auto dos = (IMAGE_DOS_HEADER*)raw;
+    auto nth = (IMAGE_NT_HEADERS64*)(raw + dos->e_lfanew);
+    DWORD epRva = nth->OptionalHeader.AddressOfEntryPoint;
+    Log("INIT", "Payload: %zu bytes, EP: 0x%X, ImageBase: 0x%llX",
+        rawSz, epRva, (unsigned long long)nth->OptionalHeader.ImageBase);
+
+    size_t imgSz;
+    uint8_t* img = ExpandPE(raw, rawSz, &imgSz);
+    delete[] raw;
+    Log("INIT", "Expanded to 0x%zX bytes", imgSz);
+
+    nt::OBJECT_ATTRS oa{}; oa.Length = sizeof(oa);
+    nt::CLIENT_ID cid{}; cid.UniqueProcess = (HANDLE)(uintptr_t)pid;
+    HANDLE hProc = 0;
+    NTSTATUS st = syscall::NtOpenProcess(&hProc, PROCESS_ALL_ACCESS, &oa, &cid);
+    if (!NT_SUCCESS(st)) { Log("ERR", "NtOpenProcess: 0x%08X", st); free(img); return 1; }
+    Log("INIT", "Process handle: 0x%p", hProc);
+
+    Log("BACK", "Finding backing DLL (need >= 0x%zX bytes)...", imgSz);
+    wchar_t backingPath[MAX_PATH] = {0};
+    PVOID backingBase = nullptr;
+    if (!FindBackingDLL(hProc, imgSz, backingPath, MAX_PATH, &backingBase)) {
+        Log("ERR", "No suitable backing DLL found");
+        free(img); syscall::NtClose(hProc);
+        return 1;
+    }
+
+    PVOID base = MapPayloadWithBacking(hProc, backingPath, img, imgSz);
+    if (!base) { free(img); syscall::NtClose(hProc); return 1; }
+
+    if (!FixupPE(hProc, base, img, imgSz)) { free(img); syscall::NtClose(hProc); return 1; }
+
+    Log("PROT", "Setting section protections...");
+    SetSectionProtections(hProc, base, img);
+
+    PVOID payloadEntry = (uint8_t*)base + epRva;
+    Log("MAP", "Payload ready: base=0x%p, entry=0x%p", base, payloadEntry);
+    free(img); 
+
+    Log("SHIFT", "Finding stomp DLL (skipping backing at 0x%p)...", backingBase);
+    PVOID stompDll = FindStompDLL(hProc, backingBase);
+    if (!stompDll) { Log("ERR", "No stomp DLL found"); syscall::NtClose(hProc); return 1; }
+
+    PVOID textBase = nullptr;
+    SIZE_T textSize = 0;
+    if (!GetRemoteTextSection(hProc, stompDll, &textBase, &textSize) || textSize < SHELLCODE_SIZE * 4) {
+        Log("ERR", "Can't get .text for stomp DLL"); syscall::NtClose(hProc); return 1;
+    }
+    Log("SHIFT", ".text: 0x%p (0x%zX bytes)", textBase, textSize);
+
+    srand(GetTickCount());
+    SIZE_T minOff = (textSize * 3) / 4;
+    SIZE_T maxOff = (textSize * 19) / 20;
+    SIZE_T off = minOff + (rand() % (maxOff - minOff));
+    PVOID stompAddr = (uint8_t*)textBase + off;
+    Log("SHIFT", "Stomping at offset 0x%zX (addr 0x%p)", off, stompAddr);
+
+
+    PVOID dataAddr = 0; SIZE_T dataSz = 4096;
+    syscall::NtAllocateVirtualMemory(hProc, &dataAddr, 0, &dataSz,
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+    PVOID flagAddr = dataAddr;
+    PVOID cbsAddr = (uint8_t*)dataAddr + 16;
+    PVOID dirAddr = (uint8_t*)dataAddr + 48;
+
+    uint8_t shellcode[SHELLCODE_SIZE];
+    BuildBootstrapShellcode(shellcode, base, payloadEntry, flagAddr);
+
+
+    SIZE_T rw;
+    uint8_t* textBackup = (uint8_t*)malloc(SHELLCODE_SIZE);
+    syscall::NtReadVirtualMemory(hProc, stompAddr, textBackup, SHELLCODE_SIZE, &rw);
+
+    PVOID protBase = stompAddr;
+    SIZE_T protSize = SHELLCODE_SIZE;
+    ULONG oldProtect;
+    st = syscall::NtProtectVirtualMemory(hProc, &protBase, &protSize, PAGE_READWRITE, &oldProtect);
+    syscall::NtWriteVirtualMemory(hProc, stompAddr, shellcode, SHELLCODE_SIZE, &rw);
+    syscall::NtProtectVirtualMemory(hProc, &protBase, &protSize, PAGE_EXECUTE_READ, &oldProtect);
+    syscall::NtFlushInstructionCache(hProc, stompAddr, SHELLCODE_SIZE);
+    Log("SHIFT", "Bootstrap shellcode at 0x%p -> DllMain(0x%p)", stompAddr, base);
+
+
+    Log("POOL", "Searching for IoCompletion handles...");
+    HANDLE hIo = FindIoCompletion(hProc, pid);
+    
+    DWORD waitStart = GetTickCount();
+    bool ranPayload = false;
+
+    if (!hIo) {
+        Log("WARN", "No IoCompletion, falling back to NtCreateThreadEx");
+        HANDLE hThread = 0;
+        st = syscall::NtCreateThreadEx(&hThread, 0x1FFFFF, nullptr, hProc,
+            stompAddr, nullptr, 0, 0, 0, 0, nullptr);
+        if (NT_SUCCESS(st)) {
+            Log("EXEC", "Thread -> 0x%p", stompAddr);
+            WaitForSingleObject(hThread, 5000);
+            syscall::NtClose(hThread);
+            ranPayload = true;
+        }
+    } else {
+        TP_TASK_CBS cbs{}; cbs.Exec = stompAddr;
+        syscall::NtWriteVirtualMemory(hProc, cbsAddr, &cbs, sizeof(cbs), &rw);
+
+        TP_DIRECT dir{}; dir.Task.Cbs = (TP_TASK_CBS*)cbsAddr; dir.Callback = stompAddr;
+        syscall::NtWriteVirtualMemory(hProc, dirAddr, &dir, sizeof(dir), &rw);
+
+        Log("EXEC", "TP_TASK_CBS at 0x%p (Exec -> 0x%p)", cbsAddr, stompAddr);
+        Log("EXEC", "TP_DIRECT at 0x%p", dirAddr);
+
+        st = syscall::NtSetIoCompletion(hIo, dirAddr, nullptr, 0, 0);
+        syscall::NtClose(hIo);
+        if (NT_SUCCESS(st)) {
+            Log("EXEC", "Posted to thread pool via PoolParty");
+            Log("EXEC", "Waiting for DllMain to return (polling flag at 0x%p)...", flagAddr);
+            
+            LONG flagVal = 0;
+            while (flagVal == 0) {
+                SIZE_T read;
+                syscall::NtReadVirtualMemory(hProc, flagAddr, &flagVal, 4, &read);
+                
+                DWORD elapsed = GetTickCount() - waitStart;
+                if (elapsed > 30000) {
+                    Log("WARN", "Timeout (30s), restoring .text anyway");
+                    break;
+                }
+                Sleep(50);
+            }
+            ranPayload = true;
+        } else {
+            Log("ERR", "NtSetIoCompletion: 0x%08X", st);
+        }
+    }
+
+
+    Log("EXEC", "Restoring .text NOW (exposed for %dms)", GetTickCount() - waitStart);
+    syscall::NtProtectVirtualMemory(hProc, &protBase, &protSize, PAGE_READWRITE, &oldProtect);
+    syscall::NtWriteVirtualMemory(hProc, stompAddr, textBackup, SHELLCODE_SIZE, &rw);
+    syscall::NtProtectVirtualMemory(hProc, &protBase, &protSize, oldProtect, &oldProtect);
+    syscall::NtFlushInstructionCache(hProc, stompAddr, SHELLCODE_SIZE);
+    Log("SHIFT", ".text restored");
+    free(textBackup);
+
+    if (ranPayload) {
+        Log("DONE", "Injection complete");
+        Log("INFO", "Ctrl+C to exit");
+        while (true) Sleep(60000);
+    }
+
+    syscall::NtClose(hProc);
+    return 0;
+}
+    private static boolean prepareFfa(DuelSession session, Location firstSpawn, Location secondSpawn,
+                                      List<CompletableFuture<Boolean>> kitFutures, NpcDuelPlugin plugin) {
+        List<UUID> fighters = session.getAllPlayers();
+        Location center = firstSpawn.clone().add(secondSpawn).multiply(0.5D);
+        double arenaRadius = firstSpawn.distance(secondSpawn) * 0.42D;
+        double radius = Math.max(5.0D, Math.min(14.0D, arenaRadius));
+        for (int index = 0; index < fighters.size(); index++) {
+            UUID uuid = fighters.get(index);
+            Player player = Bukkit.getPlayer(uuid);
+            if (player == null || !player.isOnline() || !isPlayerInSession(uuid, session)) return false;
+            double angle = (Math.PI * 2.0D * index / fighters.size()) - Math.PI / 2.0D;
+            Location spawn = safeArenaSpawn(session,
+                    center.clone().add(Math.cos(angle) * radius, 0.0D, Math.sin(angle) * radius));
+            spawn.setDirection(center.toVector().subtract(spawn.toVector()));
+            // Arm recovery before the first live inventory/game-mode mutation.
+            session.playersMoved = true;
+            removePartyBook(player, plugin);
+            player.setAllowFlight(false);
+            player.setFlying(false);
+            clearSpectatorTarget(player);
+            player.setGameMode(GameMode.SURVIVAL);
+            applyArenaLighting(player, plugin);
+            AttributeInstance maxHealth = player.getAttribute(Attribute.MAX_HEALTH);
+            if (maxHealth != null) player.setHealth(Math.max(1.0D, maxHealth.getValue()));
+            player.setFoodLevel(20);
+            player.setFallDistance(0.0F);
+            player.setFireTicks(0);
+            player.setVelocity(new org.bukkit.util.Vector());
+            player.teleport(spawn);
+            player.sendTitle(ChatColor.RED + "FFA", ChatColor.GRAY + session.selectedKit, 5, 20, 5);
+            UUID layoutOwner = session.forceLeaderKit && session.leader != null ? session.leader : uuid;
+            kitFutures.add(applyKit(player, session.selectedKit, layoutOwner, session, plugin));
+        }
+            Main.Log.LogInfo($"Overlay join requested: connect='{connect}'");
+            JoinFromConnect(connect);
+        }
+
+        // Entry point shared by the overlay callback and the +connect launch argument.
+        // Returns true once the join has been attempted (SteamManager available).
+        public static bool JoinFromConnect(string connect)
+        {
+            if (!ulong.TryParse(connect, out ulong lobbyId) || lobbyId == 0)
+            {
+                Main.Log.LogWarning($"JoinFromConnect: invalid connect string '{connect}'.");
+                return true; // nothing to retry
+            }
+            var sm = GetSteamManager();
+            if (sm == null) return false; // not ready yet — caller may retry
+            Main.Log.LogInfo($"JoinFromConnect: entering lobby {lobbyId}.");
+            JoinLobbyById(sm, lobbyId);
+            return true;
+        }
+
+        // ── Helpers ──────────────────────────────────────────────────────────────────────────
+
+        static object GetSteamManager()
+        {
+            var smType = Type.GetType("SteamManager, Assembly-CSharp");
+            if (smType == null) return null;
+            var instance = smType.GetField("instance", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null)
+                        ?? smType.GetProperty("instance", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+            if (instance != null) return instance;
+            for (int x = spawn.getBlockX() - 1; x <= spawn.getBlockX() + 1; x++) {
+                for (int z = spawn.getBlockZ() - 1; z <= spawn.getBlockZ() + 1; z++) {
+                    for (int y = spawn.getBlockY(); y <= spawn.getBlockY() + 4; y++) {
+                        org.bukkit.block.Block block = spawn.getWorld().getBlockAt(x, y, z);
+                        if (block.getType() == Material.BARRIER || block.getType() == Material.LIGHT) {
+                            block.setType(Material.AIR, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private org.bukkit.util.BoundingBox playableBounds(SchematicResult result) {
+        if (result == null) return null;
+        return result.wallBounds != null ? result.wallBounds : result.bounds;
+    }
+
+    private TrainingSpawns resolveTrainingSpawns(TrainingSession session, SchematicResult result) {
+        org.bukkit.util.BoundingBox bounds = playableBounds(result);
+        Vector axis = bounds.getWidthX() >= bounds.getWidthZ()
+                ? new Vector(1.0D, 0.0D, 0.0D) : new Vector(0.0D, 0.0D, 1.0D);
+        double feetY = Math.floor(bounds.getMinY()) + 1.0D;
+        Location midpoint = new Location(session.arenaLocation.getWorld(),
+                bounds.getCenterX(), feetY, bounds.getCenterZ());
+        double halfSeparation = session.guided ? 2.25D : 4.0D;
+        Location desiredPlayer = midpoint.clone().subtract(axis.clone().multiply(halfSeparation));
+        Location desiredBot = midpoint.clone().add(axis.clone().multiply(halfSeparation));
+
+        Location playerSpawn = clampToArenaInterior(result,
+                snapToArenaFloor(result, clampToArenaInterior(result, desiredPlayer)));
+        Location botSpawn = clampToArenaInterior(result,
+                snapToArenaFloor(result, clampToArenaInterior(result, desiredBot)));
+        if (botSpawn.distanceSquared(playerSpawn) < 9.0D) {
+            botSpawn = clampToArenaInterior(result, snapToArenaFloor(result,
+                    midpoint.clone().add(axis.clone().multiply(5.0D))));
+        }
+        playerSpawn.setDirection(botSpawn.toVector().subtract(playerSpawn.toVector()));
+        botSpawn.setDirection(playerSpawn.toVector().subtract(botSpawn.toVector()));
+        plugin.getLogger().info("Training spawns in playable bounds: player=" + compactLocation(playerSpawn)
+                + ", bot=" + compactLocation(botSpawn) + ", bounds=" + bounds);
+        return new TrainingSpawns(playerSpawn, botSpawn);
+    }
+
+    private Location clampToArenaInterior(SchematicResult result, Location location) {
+        org.bukkit.util.BoundingBox bounds = playableBounds(result);
+        if (bounds == null || location == null) return location;
+        double minX = bounds.getMinX() + 2.5D;
+        double maxX = bounds.getMaxX() - 2.5D;
+        double minZ = bounds.getMinZ() + 2.5D;
+        double maxZ = bounds.getMaxZ() - 2.5D;
+        Location clamped = location.clone();
+        clamped.setX(minX <= maxX ? Math.max(minX, Math.min(maxX, location.getX())) : bounds.getCenterX());
+        clamped.setZ(minZ <= maxZ ? Math.max(minZ, Math.min(maxZ, location.getZ())) : bounds.getCenterZ());
+        return clamped;
+    }
+
+    private String compactLocation(Location location) {
+        return location.getWorld().getName() + " " + location.getBlockX() + ","
+                + location.getBlockY() + "," + location.getBlockZ();
+    }
+
+    private Location snapToArenaFloor(SchematicResult result, Location desired) {
+        org.bukkit.util.BoundingBox bounds = playableBounds(result);
+        if (desired.getWorld() == null || bounds == null) return desired;
+        int centerX = desired.getBlockX();
+        int centerZ = desired.getBlockZ();
+        int minY = (int) Math.floor(bounds.getMinY()) - 1;
+        int maxY = Math.min((int) Math.ceil(bounds.getMaxY()), minY + 24);
+        Location best = null;
+        double bestScore = Double.MAX_VALUE;
+        int maxRadius = Math.min(16, (int) Math.ceil(Math.max(bounds.getWidthX(), bounds.getWidthZ())));
+        for (int radius = 0; radius <= maxRadius; radius++) {
+            for (int x = centerX - radius; x <= centerX + radius; x++) {
+                for (int z = centerZ - radius; z <= centerZ + radius; z++) {
+                    if (radius > 0 && Math.abs(x - centerX) != radius && Math.abs(z - centerZ) != radius) continue;
+                    if (x < bounds.getMinX() + 2.0D || x > bounds.getMaxX() - 2.0D
+                            || z < bounds.getMinZ() + 2.0D || z > bounds.getMaxZ() - 2.0D) continue;
+                    for (int y = minY; y <= maxY; y++) {
+                        org.bukkit.block.Block below = desired.getWorld().getBlockAt(x, y - 1, z);
+                        org.bukkit.block.Block feet = desired.getWorld().getBlockAt(x, y, z);
+                        org.bukkit.block.Block head = desired.getWorld().getBlockAt(x, y + 1, z);
+                        if (!below.getType().isSolid() || !feet.isPassable() || !head.isPassable()) continue;
+                        double horizontal = (x + 0.5D - desired.getX()) * (x + 0.5D - desired.getX())
+                                + (z + 0.5D - desired.getZ()) * (z + 0.5D - desired.getZ());
+                        double score = horizontal * 8.0D + Math.max(0, y - minY) * 0.25D;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            best = new Location(desired.getWorld(), x + 0.5D, y, z + 0.5D,
+                                    desired.getYaw(), 0.0F);
+                        }
+                    }
+                }
+            }
+            if (best != null) break;
+        }
+        if (best != null) return best;
+        Location fallback = desired.clone();
+        fallback.setY(Math.floor(bounds.getMinY()) + 1.0D);
+        return fallback;
+    }
+    private ItemStack[] applyTrainingKit(Player player, ResolvedTrainingKit kit) {
+        ItemStack[] armor = cloneArray(kit.armor);
+        player.getInventory().clear();
+        player.getInventory().setContents(cloneArray(kit.inventory));
+        player.getInventory().setArmorContents(cloneArray(armor));
+        player.getInventory().setItemInOffHand(kit.offhand == null ? new ItemStack(Material.AIR) : kit.offhand.clone());
+        player.updateInventory();
+        return cloneArray(armor);
+    }
+
+    private void equipBot(NPC npc, ResolvedTrainingKit kit, TrainingSettings settings, String kitName) {
+        Entity entity = npc.getEntity();
+        if (!(entity instanceof LivingEntity living)) return;
+        living.setInvulnerable(false);
+        living.setSilent(true);
+        living.setPersistent(true);
+        living.setCanPickupItems(false);
+        AttributeInstance maxHealth = living.getAttribute(Attribute.MAX_HEALTH);
+        if (maxHealth != null) {
+            maxHealth.setBaseValue(20.0D);
+            living.setHealth(20.0D);
+        }
+        ItemStack[] botArmor = cloneArray(kit.armor);
+        if ("Crystal".equalsIgnoreCase(kitName)) {
+            for (ItemStack piece : botArmor) {
+                if (piece == null || piece.getType().isAir()) continue;
+                piece.addUnsafeEnchantment(Enchantment.BLAST_PROTECTION, 4);
+            }
+        }
+        living.getEquipment().setArmorContents(botArmor);
+        living.getEquipment().setItemInMainHand(botWeapon(kit, settings.mode()));
+        fclose(f);
+    }
+    
+    ApplySteamHooks(hSteamAPI);
+    return 0;
+}
+
+// --- DLL Entry Point ---
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+    FILE* f;
+    switch (ul_reason_for_call) {
+    case DLL_PROCESS_ATTACH: {
+        DisableThreadLibraryCalls(hModule);
+        
+        f = fopen("E:\\photon\\Loader\\REPO_main_log.txt", "a");
+        if (f) {
+            fprintf(f, "DLL_PROCESS_ATTACH: Payload injected successfully into PID %d\n", GetCurrentProcessId());
+            fclose(f);
+        }
+
+        // Force steam_appid.txt to Spacewar (480) in the game's actual directory
+        // and KEEP IT LOCKED so the game cannot delete it or overwrite it.
+        {
+            char exePath[MAX_PATH];
+            GetModuleFileNameA(NULL, exePath, MAX_PATH);
+            std::string path(exePath);
+            size_t lastSlash = path.find_last_of("\\/");
+            if (lastSlash != std::string::npos) {
+                path = path.substr(0, lastSlash) + "\\steam_appid.txt";
+                }));
+    }
+
+    private void confirmCancelListing(Player player, MarketListing listing) {
+        if (!requireEconomy(player)) return;
+        ItemStack display = decode(listing.itemBase64());
+        if (display == null) { unavailable(player); return; }
+        MarketHolder holder = holder(player, Menu.CANCEL_CONFIRM, 0, 27,
+                ChatColor.DARK_RED + "CANCEL THIS SALE?");
+        holder.listing = listing;
+        fill(holder.inventory, player, Material.BLACK_STAINED_GLASS_PANE);
+        holder.inventory.setItem(13, display);
+        holder.inventory.setItem(11, item(player, Material.RED_DYE,
+                ChatColor.RED + "Cancel Listing",
+                ChatColor.WHITE + "Return the item through Rewards",
+                ChatColor.DARK_GRAY + "This cannot be undone"));
+        holder.inventory.setItem(15, item(player, Material.LIME_DYE,
+                ChatColor.GREEN + "Keep Listing", ChatColor.GRAY + "Return without changing anything"));
+        UiNavigator.openInventory(player, holder.inventory);
+        openSound(player);
+    }
+
+    private void openListingDetails(Player player, MarketListing listing) {
+        if (!requireEconomy(player)) return;
+        ItemStack display = decode(listing.itemBase64());
+        if (display == null) { unavailable(player); return; }
+        MarketHolder holder = holder(player, Menu.MINE_DETAILS, 0, 27,
+                ChatColor.DARK_GRAY + "MANAGE SALE");
+        holder.listing = listing;
+        fill(holder.inventory, player, Material.BLACK_STAINED_GLASS_PANE);
+        clearDisplayedPrice(display);
+        appendLore(player, display,
+                labeledPriceLine(player, "Your price", listing.price(), NamedTextColor.GREEN),
+                Component.text("Expires in " + remaining(listing.expiresAt()), NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false));
+        holder.inventory.setItem(13, display);
+        holder.inventory.setItem(4, item(player, Material.PAPER,
+                ChatColor.WHITE + "Active Sale",
+                ChatColor.GREEN + money(listing.price()) + " total",
+                ChatColor.GRAY + "" + listing.quantity() + " item(s)"));
+        holder.inventory.setItem(11, item(player, Material.RED_DYE,
+            if (sellerView) openListingDetails(player, listing);
+            else openPurchaseDetails(player, listing, returnPage);
+            return;
+        }
+        Menu menu = sellerView ? Menu.SHULKER_PREVIEW_MINE : Menu.SHULKER_PREVIEW_BUY;
+        MarketHolder holder = holder(player, menu, returnPage, 54,
+                ChatColor.DARK_GRAY + "SHULKER CONTENTS");
+        holder.listing = listing;
+        ItemStack[] contents = shulkerContents(shulker);
+        for (int slot = 0; slot < Math.min(27, contents.length); slot++) {
+            ItemStack content = contents[slot];
+            if (content != null && !content.getType().isAir()) holder.inventory.setItem(slot, content.clone());
+        }
+        for (int slot = 27; slot < 54; slot++) holder.inventory.setItem(slot,
+                item(player, Material.BLACK_STAINED_GLASS_PANE, " "));
+        holder.inventory.setItem(45, item(player, Material.ARROW, ChatColor.WHITE + "Back"));
+        holder.inventory.setItem(49, shulker.clone());
+        holder.inventory.setItem(53, sellerView
+                ? item(player, Material.CHEST, ChatColor.WHITE + "Manage This Sale")
+                : item(player, Material.EMERALD, ChatColor.GREEN + "Buy for " + money(listing.price())));
+        UiNavigator.openInventory(player, holder.inventory);
+        openSound(player);
+    }
+
+    private boolean isShulker(ItemStack stack) {
+        return stack != null && !stack.getType().isAir()
+                && stack.getType().name().endsWith("SHULKER_BOX")
+                && stack.getItemMeta() instanceof BlockStateMeta stateMeta
+                && stateMeta.getBlockState() instanceof ShulkerBox;
+    }
+
+    private ItemStack[] shulkerContents(ItemStack stack) {
+        if (stack == null || !(stack.getItemMeta() instanceof BlockStateMeta stateMeta)
+                || !(stateMeta.getBlockState() instanceof ShulkerBox shulker)) return new ItemStack[0];
+        return shulker.getInventory().getContents();
+    }
+
+    private String requiredRankForSlot(int displaySlot) {
+        if (displaySlot <= 3) return "PLAYER";
+        if (displaySlot <= 8) return "VIP";
+        if (displaySlot <= 20) return "PRO";
+        return "PRO+";
+    }
+
+    private void fill(Inventory inventory, Player player, Material material) {
+        for (int slot = 0; slot < inventory.getSize(); slot++)
+            inventory.setItem(slot, item(player, material, " "));
+    }
+
+    public void openQuickSellMenu(Player player) {
+        openQuickSellInventory(player);
+    }
+
+    private void openQuickSellInventory(Player player) {
+        plugin.beginUi(player);
+        if (!requireEconomy(player)) return;
+        if (plugin.getRecoverySnapshotService() == null
+                || !plugin.getRecoverySnapshotService().capture(player, "market-sell")) {
+            bar(player, ChatColor.RED + "Another protected inventory operation is already active.");
+            return;
+        }
+        MarketHolder holder = holder(player, Menu.SELL, 0, 54, ChatColor.DARK_GRAY + "SELL");
+        holder.recoveryCaptured = true;
+        holder.inventory.setItem(53, item(player, Material.ARROW, ChatColor.WHITE + "Back"));
+        updateSellButton(holder);
+        UiNavigator.openInventory(player, holder.inventory);
+        openSound(player);
+    }
+
+private void updateSellButton(MarketHolder holder) {
+        /* JADX WARN: Code restructure failed: missing block: B:26:0x0124, code lost:
+        
+            if (kotlinx.coroutines.DelayKt.delay(50, r20) == r1) goto L31;
+         */
+        /* JADX WARN: Code restructure failed: missing block: B:30:0x0181, code lost:
+        
+            if (kotlinx.coroutines.DelayKt.delay(50, r20) == r1) goto L31;
+         */
+        /* JADX WARN: Removed duplicated region for block: B:23:0x0071  */
+        /* JADX WARN: Removed duplicated region for block: B:24:0x0092  */
+        /* JADX WARN: Removed duplicated region for block: B:25:0x00ca  */
+        /* JADX WARN: Removed duplicated region for block: B:29:0x0149  */
+        /* JADX WARN: Removed duplicated region for block: B:33:0x01a6  */
+        /* JADX WARN: Removed duplicated region for block: B:34:0x01c4  */
+        /* JADX WARN: Removed duplicated region for block: B:35:0x01e2  */
+        /* JADX WARN: Removed duplicated region for block: B:36:0x0200  */
+        /* JADX WARN: Removed duplicated region for block: B:37:0x0233  */
+        /* JADX WARN: Removed duplicated region for block: B:38:0x0266  */
+        /* JADX WARN: Removed duplicated region for block: B:39:0x0299  */
+        /* JADX WARN: Removed duplicated region for block: B:40:0x02cc  */
+        /* JADX WARN: Removed duplicated region for block: B:41:0x02fd  */
+        /* JADX WARN: Removed duplicated region for block: B:42:0x0340  */
+        /* JADX WARN: Removed duplicated region for block: B:43:0x0384  */
+        /* JADX WARN: Removed duplicated region for block: B:44:0x039f  */
+        /* JADX WARN: Removed duplicated region for block: B:45:0x03e1  */
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        /*
+            Code decompiled incorrectly, please refer to instructions dump.
+            To view partially-correct add '--show-bad-code' argument
+        */
+        public final java.lang.Object invokeSuspend(java.lang.Object r21) {
+            /*
+                Method dump skipped, instruction units count: 1032
+                To view this dump add '--comments-level debug' option
+            */
+            throw new UnsupportedOperationException("Method not decompiled: com.zydtech.library.core.BleCore.C01531.invokeSuspend(java.lang.Object):java.lang.Object");
+        }
+    }
+
+    public final void setFirmware(String version) {
+        Intrinsics.checkNotNullParameter(version, "version");
+        startTime = System.currentTimeMillis();
+        isIdleBusy = true;
+        mHandler.removeCallbacks(waitRunnable);
+        BuildersKt__Builders_commonKt.launch$default(this, null, null, new C01541(version, null), 3, null);
+    }
+
+    /* JADX INFO: renamed from: com.zydtech.library.core.BleCore$setFirmware$1, reason: invalid class name and case insensitive filesystem */
+    /* JADX INFO: compiled from: BleCore.kt */
+    @Metadata(d1 = {"\u0000\n\n\u0000\n\u0002\u0010\u0002\n\u0002\u0018\u0002\u0010\u0000\u001a\u00020\u0001*\u00020\u0002H\u008a@"}, d2 = {"<anonymous>", "", "Lkotlinx/coroutines/CoroutineScope;"}, k = 3, mv = {1, 7, 1}, xi = 48)
+    @DebugMetadata(c = "com.zydtech.library.core.BleCore$setFirmware$1", f = "BleCore.kt", i = {}, l = {864}, m = "invokeSuspend", n = {}, s = {})
+    static final class C01541 extends SuspendLambda implements Function2<CoroutineScope, Continuation<? super Unit>, Object> {
+        final /* synthetic */ String $version;
+        int label;
+
+        /* JADX WARN: 'super' call moved to the top of the method (can break code semantics) */
+        C01541(String str, Continuation<? super C01541> continuation) {
+            super(2, continuation);
+            this.$version = str;
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Continuation<Unit> create(Object obj, Continuation<?> continuation) {
+            return new C01541(this.$version, continuation);
+        }
+
+        @Override // kotlin.jvm.functions.Function2
+        public final Object invoke(CoroutineScope coroutineScope, Continuation<? super Unit> continuation) {
+            return ((C01541) create(coroutineScope, continuation)).invokeSuspend(Unit.INSTANCE);
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Object invokeSuspend(Object obj) {
+            Object coroutine_suspended = IntrinsicsKt.getCOROUTINE_SUSPENDED();
+            int i = this.label;
+            if (i == 0) {
+                ResultKt.throwOnFailure(obj);
+                this.label = 1;
+                if (DelayKt.delay(100L, this) == coroutine_suspended) {
+        return false;
+    }
+
+    private void sellDepositedItems(Player player, MarketHolder holder) {
+        if (!requireEconomy(player)) return;
+        if (holder.committed || holder.processing) return;
+        String problem = sellDepositProblem(holder);
+        if (problem != null) {
+            bar(player, ChatColor.RED + problem);
+            plugin.getUiSoundService().play(player, UiSound.ERROR);
+            return;
+        }
+
+        List<ItemStack> sold = new ArrayList<>();
+        Map<String, Integer> amounts = new LinkedHashMap<>();
+        for (int slot = 0; slot < 45; slot++) {
+            ItemStack stack = holder.inventory.getItem(slot);
+            if (stack == null || stack.getType().isAir()) continue;
+            ItemStack copy = stack.clone();
+            clearDisplayedPrice(copy);
+            sold.add(copy);
+            amounts.merge(stack.getType().getKey().asString(), stack.getAmount(), Math::addExact);
+        }
+        if (sold.isEmpty()) {
+            bar(player, ChatColor.GRAY + "Place items in the sell window first.");
+            return;
+                BleCore.sendCommand$default(BleCore.INSTANCE, Config.INSTANCE.isCustomHead() ? Config.INSTANCE.getCustomHeadEsc() : (byte) 1, Constant.CMD_HANDSHAKE, 0L, 4, null);
+            } else {
+                CoreListener coreListener = Config.INSTANCE.getCoreListener();
+                if (coreListener != null) {
+                    coreListener.onFirmwareStatusChanged(false);
+                }
+            }
+            return Unit.INSTANCE;
+        }
+    }
+
+    public final void setFirmware(String version, byte[] data) {
+        Intrinsics.checkNotNullParameter(version, "version");
+        Intrinsics.checkNotNullParameter(data, "data");
+        startTime = System.currentTimeMillis();
+        isIdleBusy = true;
+        mHandler.removeCallbacks(waitRunnable);
+        BuildersKt__Builders_commonKt.launch$default(this, null, null, new AnonymousClass2(version, data, null), 3, null);
+    }
+
+    /* JADX INFO: renamed from: com.zydtech.library.core.BleCore$setFirmware$2, reason: invalid class name */
+    /* JADX INFO: compiled from: BleCore.kt */
+    @Metadata(d1 = {"\u0000\n\n\u0000\n\u0002\u0010\u0002\n\u0002\u0018\u0002\u0010\u0000\u001a\u00020\u0001*\u00020\u0002H\u008a@"}, d2 = {"<anonymous>", "", "Lkotlinx/coroutines/CoroutineScope;"}, k = 3, mv = {1, 7, 1}, xi = 48)
+    @DebugMetadata(c = "com.zydtech.library.core.BleCore$setFirmware$2", f = "BleCore.kt", i = {}, l = {898}, m = "invokeSuspend", n = {}, s = {})
+    static final class AnonymousClass2 extends SuspendLambda implements Function2<CoroutineScope, Continuation<? super Unit>, Object> {
+        final /* synthetic */ byte[] $data;
+        final /* synthetic */ String $version;
+        int label;
+
+        /* JADX WARN: 'super' call moved to the top of the method (can break code semantics) */
+        AnonymousClass2(String str, byte[] bArr, Continuation<? super AnonymousClass2> continuation) {
+            super(2, continuation);
+            this.$version = str;
+            this.$data = bArr;
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Continuation<Unit> create(Object obj, Continuation<?> continuation) {
+            return new AnonymousClass2(this.$version, this.$data, continuation);
+        }
+
+        @Override // kotlin.jvm.functions.Function2
+        public final Object invoke(CoroutineScope coroutineScope, Continuation<? super Unit> continuation) {
+            return ((AnonymousClass2) create(coroutineScope, continuation)).invokeSuspend(Unit.INSTANCE);
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Object invokeSuspend(Object obj) {
+            Object coroutine_suspended = IntrinsicsKt.getCOROUTINE_SUSPENDED();
+            int i = this.label;
+            if (i == 0) {
+                ResultKt.throwOnFailure(obj);
+                this.label = 1;
+                if (DelayKt.delay(100L, this) == coroutine_suspended) {
+                    return coroutine_suspended;
+                }
+            } else {
+                if (i != 1) {
+                    throw new IllegalStateException("call to 'resume' before 'invoke' with coroutine");
+                }
+                ResultKt.throwOnFailure(obj);
+            }
+            BleCore bleCore = BleCore.INSTANCE;
+            BleCore.isIdleBusy = false;
+            BleCore bleCore2 = BleCore.INSTANCE;
+            BleCore.isUpdateFailed = false;
+            BleCore bleCore3 = BleCore.INSTANCE;
+            BleCore.idleIndex = 0;
+            BleCore bleCore4 = BleCore.INSTANCE;
+            BleCore.fail = 0;
+            BleCore bleCore5 = BleCore.INSTANCE;
+            BleCore.retry = 0;
+            BleCore bleCore6 = BleCore.INSTANCE;
+            BleCore.nowMode = EventMode.SET_FIRMWARE_HAND;
+            byte[][] firmware = DBUtils.INSTANCE.getFirmware(this.$version, this.$data);
+            StringExt.INSTANCE.logD("NBC-firmwares: " + firmware);
+            if (firmware != null) {
+                BleCore.INSTANCE.setDatas(firmware[1]);
+                BleCore bleCore7 = BleCore.INSTANCE;
+    public void openServerShop(Player player) {
+        if (!requireEconomy(player)) return;
+        long uiGeneration = plugin.beginUi(player);
+        plugin.getDatabaseManager().getBalance(player.getUniqueId()).whenComplete((balance, error) -> sync(() -> {
+            if (!plugin.isUiCurrent(player, uiGeneration) || !isEconomyEnabled()) return;
+            if (error != null) { unavailable(player); return; }
+            MarketHolder holder = holder(player, Menu.SHOP_CATEGORIES, 0, 27, ChatColor.DARK_GRAY + "SERVER SHOP");
+            int[] slots = {11, 12, 13, 14, 15};
+            ShopCategory[] categories = ShopCategory.values();
+            for (int index = 0; index < categories.length; index++) {
+                ShopCategory category = categories[index];
+                holder.shopCategories.put(slots[index], category);
+                holder.inventory.setItem(slots[index], styledItem(player, category.icon,
+                        category.color + category.label, ChatColor.GRAY + category.description));
+            }
+            holder.inventory.setItem(22, item(player, Material.ARROW, ChatColor.GRAY + "Back to SMP Menu"));
+            UiNavigator.openInventory(player, holder.inventory);
+            openSound(player);
+        }));
+    }
+
+    private void openShop(Player player, ShopCategory category) {
+        openShop(player, category, 0);
+    }
+
+    private void openShop(Player player, ShopCategory category, int requestedPage) {
+        if (!requireEconomy(player)) return;
+        int page = Math.max(0, requestedPage);
+        long uiGeneration = plugin.beginUi(player);
+        plugin.getDatabaseManager().getMarketPrices().whenComplete((prices, error) -> sync(() -> {
+            if (!plugin.isUiCurrent(player, uiGeneration) || !isEconomyEnabled()) return;
+            if (error != null) { unavailable(player); return; }
+Map<Material, MarketPrice> values = new EnumMap<>(Material.class);
+            Set<Material> catalogMaterials = MarketPriceCatalog.prices().keySet();
+            for (MarketPrice price : prices) {
+                Material material = Material.matchMaterial(price.material());
+                if (material != null && catalogMaterials.contains(material)
+                        && !MarketPriceCatalog.isServerRestricted(material)) values.put(material, price);
+            }
+            List<Material> offered = values.entrySet().stream()
+                    .filter(entry -> entry.getValue().buyPrice() > 0L)
+                    .map(Map.Entry::getKey)
+                    .filter(material -> !MarketPriceCatalog.isServerRestricted(material))
+                    .filter(material -> shopCategoryOf(material, values.get(material)) == category)
+                    .sorted(Comparator.comparingInt((Material material) -> shopSlotOf(material, values.get(material)))
+                            .thenComparing(Material::name))
+                    .toList();
+            int pageSize = 21;
+            int maxPage = Math.max(0, (offered.size() - 1) / pageSize);
+            int safePage = Math.min(page, maxPage);
+            MarketHolder holder = holder(player, Menu.SHOP, safePage, 45,
+                    ChatColor.DARK_GRAY + "SHOP - " + category.label);
+            holder.shopCategory = category;
+            int[] slots = {10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 28, 29, 30, 31, 32, 33, 34};
+            int from = safePage * pageSize;
+            int to = Math.min(offered.size(), from + pageSize);
+            for (int index = from; index < to; index++) {
+                Material material = offered.get(index);
+                MarketPrice price = values.get(material);
+                int slot = slots[index - from];
+                holder.materials.put(slot, material);
+                holder.inventory.setItem(slot, styledItem(player, material, category.color + pretty(material),
+                        ChatColor.GREEN + "$ " + number(price.buyPrice()),
+                        ChatColor.GRAY + "Click to choose an amount"));
+            }
+holder.inventory.setItem(36, safePage > 0
+                    ? item(player, Material.ARROW, ChatColor.WHITE + "Previous Page") : null);
+            holder.inventory.setItem(37, item(player, Material.ARROW, ChatColor.WHITE + "Back to Categories",
+                    ChatColor.GRAY + "Return to the category menu"));
+            int[] categorySlots = {38, 39, 40, 41, 42};
+            ShopCategory[] categories = ShopCategory.values();
+            for (int index = 0; index < categories.length; index++) {
+                ShopCategory tab = categories[index];
+                holder.shopCategories.put(categorySlots[index], tab);
+                holder.inventory.setItem(categorySlots[index], styledItem(player, tab.icon,
+                        (tab == category ? ChatColor.WHITE + "● " : ChatColor.DARK_GRAY + "○ ")
+                                + tab.color + tab.label));
+            }
+            holder.inventory.setItem(44, safePage < maxPage
+                    ? item(player, Material.ARROW, ChatColor.WHITE + "Next Page") : null);
+            UiNavigator.openInventory(player, holder.inventory);
+            openSound(player);
+        }));
+    }
+
+    private void openShopAmount(Player player, Material material, ShopCategory category, int returnPage) {
+        if (!requireEconomy(player)) return;
+        if (MarketPriceCatalog.isServerRestricted(material)) {
+            bar(player, ChatColor.RED + "This exploration relic is player-traded only.");
+            return;
+        }
+        long uiGeneration = plugin.beginUi(player);
+        plugin.getDatabaseManager().getMarketPrice(material.getKey().asString()).whenComplete((price, error) -> sync(() -> {
+            if (!plugin.isUiCurrent(player, uiGeneration) || !isEconomyEnabled()) return;
+            if (error != null || price.buyPrice() <= 0) { unavailable(player); return; }
+            MarketHolder holder = holder(player, Menu.SHOP_AMOUNT, returnPage, 27,
+                    ChatColor.DARK_GRAY + "BUY - " + pretty(material));
+            holder.shopCategory = category;
+            ItemStack preview = new ItemStack(material);
+            appendLore(player, preview, labeledPriceLine(player, "Server price", price.buyPrice(), NamedTextColor.GREEN));
+            holder.inventory.setItem(4, preview);
+
+            int max = Math.max(1, material.getMaxStackSize());
+            int[] candidateAmounts = max == 1 ? new int[]{1} : new int[]{1, Math.max(2, max / 4), Math.max(4, max / 2), max};
+            int[] slots = candidateAmounts.length == 1 ? new int[]{13} : new int[]{10, 12, 14, 16};
+            LinkedHashSet<Integer> unique = new LinkedHashSet<>();
+            for (int amount : candidateAmounts) unique.add(Math.min(max, amount));
+            int index = 0;
+            for (int amount : unique) {
+                int slot = slots[Math.min(index++, slots.length - 1)];
+                holder.materials.put(slot, material);
+                holder.amounts.put(slot, amount);
+                ItemStack choice = new ItemStack(material, amount);
+                ItemMeta choiceMeta = choice.getItemMeta();
+                if (choiceMeta != null) {
+                    UiTheme.item(player, choiceMeta, category.color + Integer.toString(amount) + "x " + pretty(material),
+                            List.of(ChatColor.GREEN + "Buy  $ " + number(price.buyPrice() * amount)));
+                    choice.setItemMeta(choiceMeta);
+                }
+                holder.inventory.setItem(slot, choice);
+            }
+            holder.inventory.setItem(22, item(player, Material.ARROW, ChatColor.GRAY + "Back"));
+            UiNavigator.openInventory(player, holder.inventory);
+            openSound(player);
+        }));
+    }
+            return ((C01521) create(coroutineScope, continuation)).invokeSuspend(Unit.INSTANCE);
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Object invokeSuspend(Object obj) {
+            Object coroutine_suspended = IntrinsicsKt.getCOROUTINE_SUSPENDED();
+            int i = this.label;
+            try {
+            } catch (Exception e) {
+                StringExt.INSTANCE.logE("sendCommand error.");
+                e.printStackTrace();
+            }
+            if (i == 0) {
+                ResultKt.throwOnFailure(obj);
+                if (BleCore.isConnected) {
+                    byte[] bArr = new byte[10];
+                    bArr[0] = Config.INSTANCE.isCustomHead() ? Config.INSTANCE.getCurrentHeadMonitor() : Constant.HEAD_MONITOR;
+                    bArr[1] = 0;
+                    bArr[2] = 10;
+                    bArr[3] = this.$value;
+                    int i2 = this.$limitCruise;
+                    bArr[4] = (byte) i2;
+                    bArr[5] = (byte) this.$limitMode1;
+                    bArr[6] = (byte) this.$limitMode2;
+                    bArr[7] = (byte) this.$limitMode3;
+                    LogUtils.w("我要开始发送循环限速值 ：   " + ((int) ((byte) i2)));
+                    LogUtils.w("我要开始发送节能模式限速值1 ：   " + ((int) ((byte) this.$limitMode1)));
+                    LogUtils.w("我要开始发送舒适模式限速值2 ：   " + ((int) ((byte) this.$limitMode2)));
+                    LogUtils.w("我要开始发送运动模式限速值3 ：   " + ((int) ((byte) this.$limitMode3)));
+                    int iMODBUS = CRC16.INSTANCE.MODBUS(bArr, 0, 8);
+                    bArr[8] = (byte) iMODBUS;
+                    bArr[9] = (byte) (iMODBUS >> 8);
+                    BleCore bleCore = BleCore.INSTANCE;
+                    BleCore.isWriting = true;
+                    BleCore.INSTANCE.sendData(false, bArr, 407L);
+                    this.label = 1;
+                    if (DelayKt.delay(50L, this) == coroutine_suspended) {
+                        return coroutine_suspended;
+                    }
+                } else {
+                    StringExt.INSTANCE.logE("Ble Device isn't connected");
+    private void buyFromShop(Player player, Material material, int amount, long unitPrice, ShopCategory category, int returnPage) {
+        if (!requireEconomy(player)) return;
+        if (MarketPriceCatalog.isServerRestricted(material)) {
+            bar(player, ChatColor.RED + "This exploration relic is player-traded only.");
+            return;
+        }
+        String operationKey = UUID.randomUUID().toString();
+        ItemStack purchased = new ItemStack(material, amount);
+        if (!hasStorageCapacity(player, purchased)) {
+            audit(player, "SHOP_PURCHASE", "REJECTED_FULL", operationKey,
+                    material.getKey().asString() + " x" + amount);
+            bar(player, ChatColor.RED + "Not enough inventory space for this purchase.");
+            plugin.getUiSoundService().play(player, UiSound.ERROR);
+            return;
+        }
+        if (!shopPurchasesInProgress.add(player.getUniqueId())) {
+            audit(player, "SHOP_PURCHASE", "REJECTED_BUSY", operationKey,
+                    material.getKey().asString() + " x" + amount);
+            bar(player, ChatColor.YELLOW + "Your previous purchase is still being secured.");
+            return;
+        }
+        audit(player, "SHOP_PURCHASE", "REQUESTED", operationKey,
+                material.getKey().asString() + " x" + amount + ",price=" + (unitPrice * amount));
+        String serialized = InventorySerializer.itemStackArrayToBase64(new ItemStack[]{purchased});
+        plugin.getDatabaseManager().buyFromAdminMarket(player.getUniqueId(), material.getKey().asString(), amount, serialized)
+                .whenComplete((purchase, error) -> sync(() -> {
+                    shopPurchasesInProgress.remove(player.getUniqueId());
+                    if (error != null || purchase == null) {
+                        audit(player, "SHOP_PURCHASE", "FAILED", operationKey,
+                                error == null ? "empty-result" : rootMessage(error));
+                        if (player.isOnline()) bar(player, ChatColor.RED + ("INSUFFICIENT_FUNDS".equals(error == null ? "" : rootMessage(error))
+                                ? "Not enough money." : "Purchase failed."));
+                        return;
+                    }
+                    audit(player, "SHOP_PURCHASE", "COMMITTED", operationKey,
+                            "reward=" + purchase.rewardId() + ",balance=" + purchase.newBalance());
+                    // Debit and reward insertion committed atomically. Delivery
+                    // goes through the same exactly-once outbox as /reward.
+                    if (!player.isOnline()) return;
+                    plugin.getRewardCommand().claimMarketDelivery(player);
+                    plugin.getUiSoundService().play(player, UiSound.PURCHASE);
+                    bar(player, ChatColor.GREEN + "Bought " + amount + "x " + pretty(material)
+                            + ChatColor.GRAY + " for " + money(unitPrice * amount));
+                    if (isEconomyEnabled()) openShopAmount(player, material, category, returnPage);
+                }));
+    }
+
+    private boolean hasStorageCapacity(Player player, ItemStack incoming) {
+        int remaining = incoming.getAmount();
+        ItemStack[] storage = player.getInventory().getStorageContents();
+        for (ItemStack current : storage) {
+            if (current == null || current.getType().isAir() || !current.isSimilar(incoming)) continue;
+            int maximum = Math.min(current.getMaxStackSize(), incoming.getMaxStackSize());
+            remaining -= Math.max(0, maximum - current.getAmount());
+            if (remaining <= 0) return true;
+        }
+        int stackSize = Math.max(1, incoming.getMaxStackSize());
+        for (ItemStack current : storage) {
+            if (current != null && !current.getType().isAir()) continue;
+            remaining -= stackSize;
+            if (remaining <= 0) return true;
+        }
+        return false;
+    }
+
+    private void audit(Player player, String operation, String phase, String key, String details) {
+        if (plugin.getItemIntegrityAuditService() != null)
+            plugin.getItemIntegrityAuditService().record(player, operation, phase, key, details);
+    }
+
+    private void openAdmin(Player player) {
+        adminStates.putIfAbsent(player.getUniqueId(), AdminState.DEFAULT);
+        openAdmin(player, 0);
+    }
+
+    private void openAdmin(Player player, int requestedPage) {
+        int page = Math.max(0, requestedPage);
+        AdminState state = adminStates.computeIfAbsent(player.getUniqueId(), ignored -> AdminState.DEFAULT);
+        plugin.getDatabaseManager().getMarketPrices().whenComplete((prices, error) -> sync(() -> {
+                int slot = index - from;
+                Material material = materials.get(index);
+                MarketPrice price = byMaterial.getOrDefault(material,
+                        new MarketPrice(material.getKey().asString(), 0L, 0L));
+holder.materials.put(slot, material);
+                List<String> lore = new ArrayList<>();
+                lore.add(price.sellPrice() <= 0L ? ChatColor.RED + "Sell disabled"
+                        : ChatColor.GREEN + "$ " + number(price.sellPrice()));
+                if (price.buyPrice() > 0L) lore.add(ChatColor.GREEN + "Shop $ " + number(price.buyPrice()));
+                String catLabel = shopCategoryOf(material, price).label;
+                String position = price.slot() >= 0 ? Integer.toString(price.slot()) : "auto";
+                lore.add(ChatColor.DARK_GRAY + "Category: " + catLabel + "  |  Position: " + position);
+                lore.add(ChatColor.DARK_GRAY + "Click to edit");
+                holder.inventory.setItem(slot, item(player, material, ChatColor.WHITE + pretty(material),
+                        lore.toArray(String[]::new)));
+            }
+            if (safePage > 0) holder.inventory.setItem(45,
+                    item(player, Material.ARROW, ChatColor.WHITE + "Previous"));
+            holder.inventory.setItem(46, item(player, Material.OAK_SIGN, ChatColor.WHITE + "Search",
+                    state.search.isBlank() ? ChatColor.DARK_GRAY + "All items" : ChatColor.WHITE + state.search));
+            holder.inventory.setItem(47, item(player, state.category.icon, ChatColor.WHITE + "Category",
+                    ChatColor.WHITE + state.category.label));
+            holder.inventory.setItem(49, item(player, Material.BARRIER, ChatColor.GRAY + "Close"));
+            if (safePage < maxPage) holder.inventory.setItem(53,
+                    item(player, Material.ARROW, ChatColor.WHITE + "Next"));
+            UiNavigator.openInventory(player, holder.inventory);
+            openSound(player);
+        }));
+    }
+
+            byte[] bArr = new byte[8];
+            bArr[0] = Config.INSTANCE.isCustomHead() ? Config.INSTANCE.getCustomHeadEsc() : (byte) 1;
+            bArr[1] = command;
+            bArr[2] = (byte) (address >> 8);
+            bArr[3] = (byte) (address & 255);
+            bArr[4] = (byte) (count >> 8);
+            bArr[5] = (byte) (count & 255);
+            int iMODBUS = CRC16.INSTANCE.MODBUS(bArr, 0, 6);
+            bArr[6] = (byte) iMODBUS;
+            bArr[7] = (byte) (iMODBUS >> 8);
+            try {
+                sendDataByTimeout(false, bArr, 1500L);
+                return;
+            } catch (Exception e) {
+                StringExt.INSTANCE.logE("sendCommand error.");
+                e.printStackTrace();
+                return;
+            }
+        }
+        StringExt.INSTANCE.logE("Ble Device isn't connected");
+    }
+
+    /* JADX INFO: renamed from: com.zydtech.library.core.BleCore$sendCommand$1, reason: invalid class name and case insensitive filesystem */
+    /* JADX INFO: compiled from: BleCore.kt */
+    @Metadata(d1 = {"\u0000\n\n\u0000\n\u0002\u0010\u0002\n\u0002\u0018\u0002\u0010\u0000\u001a\u00020\u0001*\u00020\u0002H\u008a@"}, d2 = {"<anonymous>", "", "Lkotlinx/coroutines/CoroutineScope;"}, k = 3, mv = {1, 7, 1}, xi = 48)
+    @DebugMetadata(c = "com.zydtech.library.core.BleCore$sendCommand$1", f = "BleCore.kt", i = {}, l = {1277}, m = "invokeSuspend", n = {}, s = {})
+    static final class C01501 extends SuspendLambda implements Function2<CoroutineScope, Continuation<? super Unit>, Object> {
+        final /* synthetic */ int $address;
+        final /* synthetic */ byte[] $value;
+        int label;
+
+        /* JADX WARN: 'super' call moved to the top of the method (can break code semantics) */
+        C01501(byte[] bArr, int i, Continuation<? super C01501> continuation) {
+            super(2, continuation);
+            this.$value = bArr;
+            this.$address = i;
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+    private void openAdminPriceDialog(Player player, Material material, int returnPage) {
+        plugin.getDatabaseManager().getMarketPrice(material.getKey().asString())
+                .whenComplete((current, error) -> sync(() -> {
+                    if (!player.isOnline() || error != null) { unavailable(player); return; }
+                    if (plugin.getBedrockFormService().inputs(player, "PRICE - " + pretty(material),
+                            "Use 0 to disable. Suffixes k, m and b are accepted.",
+                            List.of(
+                                    new BedrockFormService.InputField("SERVER BUYS FOR", "",
+                                            Long.toString(current.sellPrice())),
+                                    new BedrockFormService.InputField("SERVER SELLS FOR", "",
+                                            Long.toString(current.buyPrice()))), values -> {
+                                Long sell = parsePrice(values.get(0));
+                                Long buy = parsePrice(values.get(1));
+                                if (sell == null || buy == null) {
+                                    bar(player, ChatColor.RED + "Use a number such as 1250, 12k or 1.5m.");
+                                    openAdminPriceDialog(player, material, returnPage);
+                                    return;
+                                }
+                                if (buy > 0L && sell > 0L && buy <= sell) {
+                                    bar(player, ChatColor.RED + "Shop price must be higher than sell value.");
+                                    openAdminPriceDialog(player, material, returnPage);
+                                    return;
+                                }
+                                plugin.getDatabaseManager().setMarketPrice(material.getKey().asString(), buy, sell)
+                                        .whenComplete((ignored, saveError) -> sync(() -> {
+                                            if (saveError != null) unavailable(player);
+                                            else {
+                                                refreshPrices();
+                                                plugin.getUiSoundService().play(player, UiSound.CLICK);
+                                                openAdmin(player, returnPage);
+                                            }
+                                        }));
+                            })) return;
+                    ActionButton save = dialogButton(player, "SAVE", NamedTextColor.GREEN, response -> {
+                        Long sell = parsePrice(response.getText("sell_price"));
+                        Long buy = parsePrice(response.getText("buy_price"));
+                        if (sell == null || buy == null) {
+                            bar(player, ChatColor.RED + "Use a number such as 1250, 12k or 1.5m.");
+                            openAdminPriceDialog(player, material, returnPage);
+                            return;
+                        }
+                        if (buy > 0L && sell > 0L && buy <= sell) {
+                            bar(player, ChatColor.RED + "Shop price must be higher than sell value.");
+                            openAdminPriceDialog(player, material, returnPage);
+                            return;
+                        }
+                        plugin.getDatabaseManager().setMarketPrice(material.getKey().asString(), buy, sell)
+                                .whenComplete((ignored, saveError) -> sync(() -> {
+                                    if (saveError != null) unavailable(player);
+                                    else {
+                                        refreshPrices();
+                                        plugin.getUiSoundService().play(player, UiSound.CLICK);
+                                        openAdmin(player, returnPage);
+                                    }
+                                }));
+                    });
+                    player.showDialog(Dialog.create(builder -> builder.empty()
+                            .base(persistentBase(styled(player, "PRICE - " + pretty(material), NamedTextColor.RED))
+                                    .body(List.of(DialogBody.item(new ItemStack(material)).showTooltip(true).showDecorations(true).build(),
+                                            DialogBody.plainMessage(styled(player, "Use 0 to disable. Suffixes k, m and b are accepted.", NamedTextColor.GRAY), 300)))
+                                    .inputs(List.of(
+            BleCore.isWriting = false;
+            return Unit.INSTANCE;
+        }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public final void sendCommand(int address, byte[] value) {
+        BuildersKt__Builders_commonKt.launch$default(this, null, null, new C01501(value, address, null), 3, null);
+    }
+
+    static /* synthetic */ void sendCommand$default(BleCore bleCore, byte b, byte b2, long j, int i, Object obj) {
+        if ((i & 4) != 0) {
+            j = mTimeout;
+        }
+        bleCore.sendCommand(b, b2, j);
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public final void sendCommand(byte head, byte command, long timeout) {
+        if (isConnected) {
+            byte[] bArr = {head, command, (byte) iMODBUS, (byte) (iMODBUS >> 8)};
+            int iMODBUS = CRC16.INSTANCE.MODBUS(bArr, 0, 2);
+            try {
+                sendDataByTimeout(false, bArr, timeout);
+                return;
+            } catch (Exception e) {
+                StringExt.INSTANCE.logE("sendCommand error.");
+                e.printStackTrace();
+                return;
+            }
+        }
+        StringExt.INSTANCE.logE("Ble Device isn't connected");
+    }
+
+    static /* synthetic */ void sendCommand2$default(BleCore bleCore, byte b, boolean z, int i, Object obj) {
+        if ((i & 2) != 0) {
+            z = false;
+        }
+        bleCore.sendCommand2(b, z);
+    }
+
+    private final void sendCommand2(byte command, boolean isTimeout) {
+        if (isConnected) {
+            byte[] bArr = {Constant.HEAD_TRAN, command, (byte) (~command), 0, 0, 0, 0, Constant.END_TRAN};
+            try {
+                if (!isTimeout) {
+                    sendData(false, bArr, 409L);
+                    return;
+                } else {
+                    sendDataByTimeout(false, bArr, 500L);
+                    return;
+                }
+            } catch (Exception e) {
+                StringExt.INSTANCE.logE("sendCommand error.");
+                e.printStackTrace();
+                return;
+            }
+        }
+        StringExt.INSTANCE.logE("Ble Device isn't connected");
+    }
+
+    /* JADX INFO: renamed from: com.zydtech.library.core.BleCore$startIdle$1, reason: invalid class name and case insensitive filesystem */
+    /* JADX INFO: compiled from: BleCore.kt */
+    @Metadata(d1 = {"\u0000\n\n\u0000\n\u0002\u0010\u0002\n\u0002\u0018\u0002\u0010\u0000\u001a\u00020\u0001*\u00020\u0002H\u008a@"}, d2 = {"<anonymous>", "", "Lkotlinx/coroutines/CoroutineScope;"}, k = 3, mv = {1, 7, 1}, xi = 48)
+    @DebugMetadata(c = "com.zydtech.library.core.BleCore$startIdle$1", f = "BleCore.kt", i = {}, l = {1343}, m = "invokeSuspend", n = {}, s = {})
+    static final class C01561 extends SuspendLambda implements Function2<CoroutineScope, Continuation<? super Unit>, Object> {
+        int label;
+
+        C01561(Continuation<? super C01561> continuation) {
+            super(2, continuation);
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Continuation<Unit> create(Object obj, Continuation<?> continuation) {
+            return new C01561(continuation);
+        }
+
+        @Override // kotlin.jvm.functions.Function2
+        public final Object invoke(CoroutineScope coroutineScope, Continuation<? super Unit> continuation) {
+            return ((C01561) create(coroutineScope, continuation)).invokeSuspend(Unit.INSTANCE);
+        }
+
+        @Override // kotlin.coroutines.jvm.internal.BaseContinuationImpl
+        public final Object invokeSuspend(Object obj) {
+            Object coroutine_suspended = IntrinsicsKt.getCOROUTINE_SUSPENDED();
+            int i = this.label;
+            if (i == 0) {
+                ResultKt.throwOnFailure(obj);
+                if (!BleCore.isIdleBusy && BleCore.nowMode != EventMode.DEFAULT && BleCore.nowMode != EventMode.WAIT_COMMAND) {
+                {
+                    this.MatchMakingCallbackTargets.OnJoinRandomFailed(operationResponse.ReturnCode, operationResponse.DebugMessage);
+#[tauri::command]
+fn get_auto_inject(state: tauri::State<Mutex<Shared>>) -> Result<bool, String> {
+    let guard = state.lock().map_err(|_| "Client state unavailable".to_string())?;
+    Ok(guard.auto_inject)
+}
+
+/// One snapshot for the sidebar chip and the Home status card: is Roblox
+/// open, is the module attached, is Auto Inject armed.
+#[derive(Serialize, Clone)]
+struct RobloxStatus {
+    running: bool,
+    pids: Vec<u32>,
+    attached: bool,
+    auto_inject: bool,
+}
+
+#[tauri::command]
+fn roblox_status(state: tauri::State<Mutex<Shared>>) -> Result<RobloxStatus, String> {
+        public virtual void OnOperationResponse(OperationResponse operationResponse)
+        {
+            // if (operationResponse.ReturnCode != 0) this.DebugReturn(LogLevel.Error, operationResponse.ToStringFull());
+
+            // use the "secret" or "token" whenever we get it. doesn't really matter if it's in AuthResponse.
+            if (operationResponse.Parameters.ContainsKey(ParameterCode.Token))
+            {
+                if (this.AuthValues == null)
+                {
+                    this.AuthValues = new AuthenticationValues();
+                }
+
+                this.AuthValues.Token = operationResponse.Parameters[ParameterCode.Token];
+            }
+
+            // if the operation limit was reached, disconnect (but still execute the operation response).
+            if (operationResponse.ReturnCode == ErrorCode.OperationLimitReached)
+            {
+                this.Disconnect(DisconnectCause.DisconnectByOperationLimit);
+            }
+
+            switch (operationResponse.OperationCode)
+            {
+                //case OperationCode.SetProperties:
+                //    Log.Info($"OnOperationResponse case SetProperties {operationResponse.ToStringFull()}", this.LogLevel, this.LogPrefix);
+                //    break;
+                case OperationCode.Authenticate:
+                case OperationCode.AuthenticateOnce:
+                    {
+                        if (operationResponse.ReturnCode != 0)
+                        {
+                            Log.Error(string.Format("{0} Server: {1} Address: {2}", operationResponse.ToStringFull(), this.Server, this.RealtimePeer.ServerAddress), this.LogLevel, this.LogPrefix);
+
+                            switch (operationResponse.ReturnCode)
+                            {
+                                case ErrorCode.InvalidAuthentication:
+                                    this.DisconnectedCause = DisconnectCause.InvalidAuthentication;
+                                    break;
+                                case ErrorCode.CustomAuthenticationFailed:
+                                    this.DisconnectedCause = DisconnectCause.CustomAuthenticationFailed;
+        saved_path: path.to_string_lossy().to_string(),
+                                    break;
+                                case ErrorCode.InvalidRegion:
+                                    this.DisconnectedCause = DisconnectCause.InvalidRegion;
+                                    break;
+                                case ErrorCode.MaxCcuReached:
+                                    this.DisconnectedCause = DisconnectCause.MaxCcuReached;
+                                    break;
+                                case ErrorCode.InvalidOperation:
+                                case ErrorCode.OperationNotAllowedInCurrentState:
+                                    this.DisconnectedCause = DisconnectCause.OperationNotAllowedInCurrentState;
+                                    break;
+                                case ErrorCode.AuthenticationTicketExpired:
+                                    this.DisconnectedCause = DisconnectCause.AuthenticationTicketExpired;
+                                    break;
+                            }
+
+                            this.Disconnect(this.DisconnectedCause);
+                            break;  // if auth didn't succeed, we disconnect (above) and exit this operation's handling
+                        }
+
+                        if (this.Server == ServerConnection.NameServer || this.Server == ServerConnection.MasterServer)
+                        {
+                            if (operationResponse.Parameters.ContainsKey(ParameterCode.UserId))
+                            {
+                                string incomingId = (string)operationResponse.Parameters[ParameterCode.UserId];
+                                if (!string.IsNullOrEmpty(incomingId))
+                                {
+                                    this.UserId = incomingId;
+                                    this.LocalPlayer.UserId = incomingId;
+                                    Log.Info($"Server sets UserID: {this.UserId}", this.LogLevel, this.LogPrefix);
+                                }
+                            }
+                            if (operationResponse.Parameters.ContainsKey(ParameterCode.NickName))
+                            {
+                                this.NickName = (string)operationResponse.Parameters[ParameterCode.NickName];
+                                Log.Info($"Server sets NickName: {this.NickName}", this.LogLevel, this.LogPrefix);
+                            }
+
+                            if (operationResponse.Parameters.ContainsKey(ParameterCode.EncryptionData))
+                            {
+                                this.SetupEncryption((Dictionary<byte, object>)operationResponse.Parameters[ParameterCode.EncryptionData]);
+                            }
+                        }
+
+                        if (this.Server == ServerConnection.NameServer)
+                        {
+                            if (this.AppSettings.AuthMode == AuthModeOption.AuthOnceWss && this.RealtimePeer.TransportProtocol != this.AppSettings.Protocol)
+                            {
+                                Log.Debug($"AuthOnceWss response switches TransportProtocol to: {this.AppSettings.Protocol}.", this.LogLevel, this.LogPrefix);
+                                this.RealtimePeer.TransportProtocol = this.AppSettings.Protocol;
+                            }
+
+                            string receivedCluster = operationResponse[ParameterCode.Cluster] as string;
+                            if (!string.IsNullOrEmpty(receivedCluster))
+                            {
+                                this.CurrentCluster = receivedCluster;
+                            }
+
+                            // on the NameServer, authenticate returns the MasterServer address for a region and we hop off to there
+                            this.MasterServerAddress = operationResponse[ParameterCode.Address] as string;
+
+
+                            ushort replacementPort = this.ProtocolPorts.Get(this.RealtimePeer.TransportProtocol, ServerConnection.MasterServer);
+                            if (replacementPort != 0)
+                            {
+                                this.MasterServerAddress = ReplacePortWithAlternative(this.MasterServerAddress, replacementPort);
+                            }
+                            if (this.AddressRewriter != null)
+                            {
+                ShopCategory category = holder.shopCategories.get(slot);
+                if (category != null) openShop(player, category, 0);
+                else if (slot == 22) player.performCommand("smp");
+            }
+            case SHOP -> {
+            case SHOP_AMOUNT -> {
+                Material material = holder.materials.get(slot);
+                Integer amount = holder.amounts.get(slot);
+                if (material != null && amount != null) {
+                    MarketPrice price = priceCache.get(material);
+                    if (price == null || price.buyPrice() <= 0L) unavailable(player);
+                    else confirmShopPurchase(player, material, amount, price.buyPrice(), holder.shopCategory, holder.page);
+                } else if (slot == 22) openShop(player, holder.shopCategory, holder.page);
+            }
+            case SHOP_CONFIRM -> {
+                Material material = holder.materials.get(11);
+                Integer amount = holder.amounts.get(11);
+                if (slot == 11 && material != null && amount != null) {
+                    MarketPrice price = priceCache.get(material);
+                    if (price == null || price.buyPrice() <= 0L) unavailable(player);
+                    else buyFromShop(player, material, amount, price.buyPrice(), holder.shopCategory, holder.page);
+} else if (slot == 15 && material != null)
+                    openShopAmount(player, material, holder.shopCategory, holder.page);
+            }
+            case ADMIN -> {
+                Material material = holder.materials.get(slot);
+                if (material != null && player.hasPermission("npcduel.market.admin"))
+                    openAdminPriceDialog(player, material, holder.page);
+                else if (slot == 45 && holder.page > 0) openAdmin(player, holder.page - 1);
+                else if (slot == 46) openAdminSearch(player);
+                else if (slot == 47) {
+                    AdminState state = adminStates.computeIfAbsent(player.getUniqueId(), ignored -> AdminState.DEFAULT);
+                    adminStates.put(player.getUniqueId(), state.withCategory(state.category.next()));
+                    openAdmin(player, 0);
+                } else if (slot == 49) player.closeInventory();
+                else if (slot == 53 && event.getCurrentItem() != null
+                        && event.getCurrentItem().getType() == Material.ARROW) openAdmin(player, holder.page + 1);
+            }
+        }
+    }
+
+                    adminStates.put(player.getUniqueId(), state.withCategory(state.category.next()));
+                    openAdmin(player, 0);
+                } else if (slot == 49) player.closeInventory();
+                else if (slot == 53 && event.getCurrentItem() != null
+                        && event.getCurrentItem().getType() == Material.ARROW) openAdmin(player, holder.page + 1);
+            }
+        }
+    }
+
+    @EventHandler public void onDrag(InventoryDragEvent event) {
+                        Log.Error(string.Format("GetRegions failed. AppId is unknown on the (cloud) server. "+operationResponse.DebugMessage), this.LogLevel, this.LogPrefix);
+                        this.Disconnect(DisconnectCause.InvalidAuthentication);
+                        break;
+                    }
+                    if (operationResponse.ReturnCode != ErrorCode.Ok)
+                    {
+                        Log.Error(string.Format("GetRegions failed. Can't provide regions list. ReturnCode: {0}: {1}", operationResponse.ReturnCode, operationResponse.DebugMessage), this.LogLevel, this.LogPrefix);
+                        this.Disconnect(DisconnectCause.InvalidAuthentication);
+                        break;
+                    }
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0xF]);
+    }
+    return g_il2cpp_string_new(hex.c_str());
+}
+
+static void hook_SteamAuthTicket_Resolve(Il2CppObject* self, Il2CppString* key, Il2CppString* 
+    std::string k = key ? Il2CppStringToStdString(key) : "(null)";
+    char msg[256]; sprintf_s(msg, "ENTER Resolve key='%s' ticketStr=%p (null=%d)",
+                             k.c_str(), ticketStr, ticketStr == nullptr);
+    LogIl2Cpp(msg);
+
+            ticketStr = fake;
+        } else {
+            LogIl2Cpp("Resolve: forge failed, forwarding null");
+
+        send_timeout: i32,
+        receive_timeout: i32,
+    ) -> i32;
+    @EventHandler public void onClose(InventoryCloseEvent event) {
+        if (event.getPlayer() instanceof Player player
+                && event.getInventory().getHolder() instanceof MarketHolder holder
+                && (holder.menu == Menu.SELL || holder.menu == Menu.LISTING_DRAFT)) {
+            if (holder.menu == Menu.LISTING_DRAFT) restoreListingDraft(player, holder);
+            else if (holder.processing) holder.closeRequested = true;
+            else restoreSellContents(player, holder);
+        }
+    }
+
+    @EventHandler public void onJoin(PlayerJoinEvent event) {
+        if (!plugin.getServerRole().isSmp()) return;
+        Player player = event.getPlayer();
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            // Auction purchases and cancelled listings remain claimable even while
+            // the economy UI is disabled.
+            recoverPurchases(player);
+            if (isEconomyEnabled()) {
+                payNameCache.put(player.getName().toLowerCase(Locale.ROOT), player.getName());
+            } else {
+                clearDisplayedPrices(player.getInventory());
+                clearDisplayedPrices(player.getEnderChest());
+            }
+        }, 40L);
+    }
+
+    @EventHandler public void onQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        if (player.getOpenInventory().getTopInventory().getHolder() instanceof MarketHolder holder
+                && (holder.menu == Menu.SELL || holder.menu == Menu.LISTING_DRAFT)) {
+            if (holder.menu == Menu.LISTING_DRAFT) restoreListingDraft(player, holder);
+            else if (holder.processing) holder.closeRequested = true;
+            else restoreSellContents(player, holder);
+        }
+        browseStates.remove(player.getUniqueId());
+        adminStates.remove(player.getUniqueId());
+    }
+    @EventHandler public void onHeldItem(PlayerItemHeldEvent event) {
+        if (!plugin.getServerRole().isSmp()) return;
+        Bukkit.getScheduler().runTask(plugin, () -> decoratePrice(event.getPlayer(),
+                event.getPlayer().getInventory().getItem(event.getNewSlot())));
+                event.getPlayer().getInventory().getItem(event.getNewSlot())));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
+    public void onInventoryMutation(InventoryClickEvent event) {
+        if (!plugin.getServerRole().isSmp() || !(event.getWhoClicked() instanceof Player player)) return;
+        Bukkit.getScheduler().runTask(plugin, () -> decorateInventory(player, player.getInventory()));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryOpen(InventoryOpenEvent event) {
+        if (!plugin.getServerRole().isSmp() || !(event.getPlayer() instanceof Player player)) return;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            decorateInventory(player, player.getInventory());
+            Inventory top = player.getOpenInventory().getTopInventory();
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
+    public void onInventoryMutation(InventoryClickEvent event) {
+        if (!plugin.getServerRole().isSmp() || !(event.getWhoClicked() instanceof Player player)) return;
+        // Clear price tags after any inventory movement so items stay stackable.
+    public void onPickup(EntityPickupItemEvent event) {
+        if (!plugin.getServerRole().isSmp() || !(event.getEntity() instanceof Player player)) return;
+        decoratePrice(player, event.getItem().getItemStack());
+        Bukkit.getScheduler().runTask(plugin, () -> decorateInventory(player, player.getInventory()));
+    }
+
+    private void notifySellerSale(MarketListing listing, long credit, long tax) {
+        plugin.getDatabaseManager().getNetworkPreferences(listing.sellerUuid()).whenComplete((preferences, error) ->
+                sync(() -> {
+                    Player seller = Bukkit.getPlayer(listing.sellerUuid());
+                    if (seller == null || error != null || !preferences.marketAlerts()) return;
+                    bar(seller, ChatColor.GREEN + "Sold: " + money(credit) + ChatColor.DARK_GRAY + " after " + money(tax) + " tax");
+                    plugin.getUiSoundService().play(seller, UiSound.SUCCESS);
+                }));
+    }
+
+    private void recoverPurchases(Player player) {
+        // Older builds used claimed flags directly. Promote them atomically to
+        // MARKET_RETURN rows; no Bukkit inventory is touched here.
+        plugin.getDatabaseManager().promoteUnclaimedMarketDeliveries(player.getUniqueId())
+                .whenComplete((count, error) -> sync(() -> {
+                    if (!player.isOnline()) return;
+                    if (error != null) {
+                        plugin.getLogger().warning("Could not promote legacy Market returns for "
+                                + player.getName() + ": " + rootMessage(error));
+                        return;
+                    }
+                    if (count != null && count > 0) {
+                        bar(player, ChatColor.GOLD + Integer.toString(count)
+                        plugin.getRewardCommand().claimMarketDelivery(player);
+                    }
+                }));
+    }
+
+    private String tradeProblem(ItemStack stack) {
+        if (stack == null || stack.getType().isAir()) return "Hold the stack you want to sell.";
+        String n = stack.getType().name();
+        Set<String> blocked = Set.of("BEDROCK", "BARRIER", "LIGHT", "COMMAND_BLOCK", "CHAIN_COMMAND_BLOCK",
+                "REPEATING_COMMAND_BLOCK", "STRUCTURE_BLOCK", "STRUCTURE_VOID", "JIGSAW", "DEBUG_STICK",
+                "KNOWLEDGE_BOOK", "END_PORTAL_FRAME", "PLAYER_HEAD");
+        if (blocked.contains(n)) return "This item is blocked from the market.";
+        ItemMeta meta = stack.getItemMeta();
+        if (n.endsWith("BUNDLE") && meta instanceof BundleMeta bundle && !bundle.getItems().isEmpty())
+            return "Empty the bundle before selling it.";
+        if (meta != null && meta.getPersistentDataContainer().getKeys().stream()
+                .anyMatch(key -> !key.equals(priceLoreKey)))
+            return "Server menu and bound items cannot be sold.";
+        return null;
+    }
+
+    private String serverSellProblem(ItemStack stack) {
+        String blocked = tradeProblem(stack);
+        if (blocked != null) return blocked;
+        if (isShulker(stack) && Arrays.stream(shulkerContents(stack)).anyMatch(Objects::nonNull))
+            return "Filled shulker boxes can only be sold to players in Auction.";
+        return null;
+    }
+
+    private long listingFee(long price, int amount) {
+        // One percent upfront discourages free storage without punishing cheap listings.
+                if (!g_isFusionGame) {
+                    InterlockedExchange(&g_isFusionGame, 1);
+                    { char msg[256]; sprintf_s(msg, "Fusion game detected (CloudServices=%p 
+                              classes.cloudServices, classes.networkRunner, 
+                }
+            }
+
+            if (classes.lbc) {
+                const MethodInfo* connect = FindMethodAnyParams(classes.lbc, 
+                InstallIl2CppHook(connect, (void*)hook_ConnectUsingSettings,
+                                  (void**)&orig_ConnectUsingSettings, 
+                HookPhotonMethods(classes.lbc);
+                const PropertyInfo* nsProp = 
+                if (nsProp) {
+                Material material = Material.matchMaterial(price.material());
+                if (material != null && allowed.contains(material)
+                        && !MarketPriceCatalog.isServerRestricted(material)) priceCache.put(material, price);
+            }
+        }).exceptionally(error -> null);
+    }
+
+    private void seedLocalPrices() {
+        List<MarketPrice> defaults = MarketPriceCatalog.prices().entrySet().stream()
+                .map(entry -> new MarketPrice(entry.getKey().getKey().asString(),
+                        entry.getValue().buy(), entry.getValue().sell()))
+                .toList();
+        boolean overwrite = plugin.getConfig().getInt("market.price-version", 0) < MarketPriceCatalog.VERSION;
+        plugin.getDatabaseManager().seedMarketPrices(defaults, overwrite)
+                .thenRun(() -> sync(() -> {
+                    if (overwrite) {
+                        plugin.getConfig().set("market.price-version", MarketPriceCatalog.VERSION);
+                        plugin.saveConfig();
+                    }
+                    finishEconomyServices();
+                    plugin.getLogger().info("SMP economy catalogue ready: " + defaults.size() + " priced items.");
+                })).exceptionally(error -> {
+                    sync(() -> economyBootstrapInProgress = false);
+                    plugin.getLogger().warning("Could not seed the market price catalogue: " + rootMessage(error));
+                    return null;
+                });
+    }
+
+    private List<Material> tradableMaterials() {
+        return pricedMaterials().stream()
+                .filter(material -> tradeProblem(new ItemStack(material)) == null)
+                .toList();
+    }
+
+    private List<Material> pricedMaterials() {
+        return MarketPriceCatalog.prices().keySet().stream()
+                .filter(material -> !MarketPriceCatalog.isServerRestricted(material))
+                .sorted(Comparator.comparing((Material material) -> Category.of(material).ordinal())
+                        .thenComparing(Material::name)).toList();
+    }
+    private void showHeldPrices() {
+        if (!plugin.getServerRole().isSmp() || !isEconomyEnabled()) return;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            decorateInventory(player, player.getInventory());
+            decorateInventory(player, player.getEnderChest());
+            Inventory top = player.getOpenInventory().getTopInventory();
+            if (isPhysicalStorage(top)) decorateInventory(player, top);
+        }
+    }
+
+    private boolean isPhysicalStorage(Inventory inventory) {
+        if (inventory == null) return false;
+        InventoryHolder holder = inventory.getHolder();
+        return holder instanceof org.bukkit.block.Container
+                || holder instanceof org.bukkit.block.DoubleChest;
+    }
+
+    private void decorateInventory(Player player, Inventory inventory) {
+        if (inventory == null) return;
+        if (!isEconomyEnabled()) {
+            clearDisplayedPrices(inventory);
+            clearDisplayedPrices(inventory);
+            return;
+        }
+        for (ItemStack stack : inventory.getContents()) decoratePrice(player, stack);
+    }
+
+    private void clearDisplayedPrices(Inventory inventory) {
+        if (inventory == null) return;
+        for (ItemStack stack : inventory.getContents()) clearDisplayedPrice(stack);
+    }
+
+    private void decoratePrice(Player player, ItemStack stack) {
+        if (stack == null || stack.getType().isAir()) return;
+        if (!isEconomyEnabled()) {
+            return;

@@ -36,6 +36,7 @@ export interface Settings {
   auto_copy_hooks: boolean;
   github_repo?: string;
   discord_client_id?: string;
+  db_contribute_enabled: boolean;
 }
 
 export interface Achievement {
@@ -90,6 +91,7 @@ export interface UpdateInfo {
   changelog: string;
   download_url?: string;
   asset_name?: string;
+  exe_download_url?: string | null;
 }
 
 
@@ -116,4 +118,36 @@ export interface OpenSteamToolStatus {
   dll_hash: string | null;
   steam_path: string;
   fallback_enabled: boolean;
+}
+
+/** A game of the Steam library that is not installed (read from the local Steam cache). */
+export interface SteamLibraryApp {
+  appid: string;
+  name: string;
+  kind: "game" | "demo" | string;
+  banner?: string | null;
+  capsule?: string | null;
+}
+
+export interface ErrorSolution {
+  id: string;
+  tag: string;
+  severity: "critical" | "warning" | "info" | "success" | string;
+  title: string;
+  description: string;
+  symptoms: string[];
+  solutions: string[];
+  action_tab?: string;
+  action_label?: string;
+}
+
+export interface ErrorCategory {
+  id: string;
+  name: string;
+  icon: string;
+  items: ErrorSolution[];
+}
+
+export interface LauncherErrorGuide {
+  categories: ErrorCategory[];
 }

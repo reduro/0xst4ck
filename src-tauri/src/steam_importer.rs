@@ -7,8 +7,28 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+// Serialises the "scan Steam libraries + append new games" pipeline across every
+// caller (boot sequence, auto-sync on focus, 60s interval, manual import button).
+// Two concurrent runs used to each count the same new games and race on
+// games.json writes, producing ghost "jeu ajouté 2" toasts with no actual
+// addition.
+//
+// AtomicBool rather than Mutex because the import future carries await points
+// (banner HTTP fetches), and std's MutexGuard is !Send so it can't be held
+// across those awaits. The ImportGuard RAII type below resets the flag even
+// on panic or early return.
+static IMPORT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct ImportGuard;
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        IMPORT_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 const EXE_BLACKLIST: &[&str] = &[
     "unitycrashhandler",
@@ -58,8 +78,15 @@ pub fn detect_steam_install_path() -> PathBuf {
     }
 
     // Try Windows Registry HKCU\Software\Valve\Steam
-    if let Ok(output) = Command::new("reg")
-        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+    let mut reg = Command::new("reg");
+    reg.args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]);
+    #[cfg(windows)]
+    {
+        // No console window flash (this runs on every auto sync).
+        use std::os::windows::process::CommandExt;
+        reg.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Ok(output) = reg
         .output()
     {
         if output.status.success() {
@@ -306,7 +333,84 @@ pub fn find_game_executable(install_dir: &Path, game_name: &str) -> Option<PathB
     scored_candidates.last().map(|(_, p)| p.clone())
 }
 
+/// Removes Steam games that were uninstalled through Steam.
+/// A game is removed only when ALL of these hold, so nothing is lost by mistake:
+///   - its exe lives under `<library>\steamapps\common\` of a library that is currently reachable
+///     (a disconnected external drive never triggers a removal),
+///   - no `appmanifest_<appid>.acf` exists in any library anymore,
+///   - the executable itself no longer exists.
+/// Games added manually outside Steam libraries are never touched.
+pub fn prune_uninstalled_steam_games() -> Result<usize, String> {
+    // Share the import flag: a concurrent import may be mid-write, and
+    // reading games.json under that race could lead us to delete a freshly
+    // added game.
+    if IMPORT_RUNNING.swap(true, Ordering::AcqRel) {
+        return Ok(0);
+    }
+    let _guard = ImportGuard;
+
+    let main_steam = detect_steam_install_path();
+    let reachable: Vec<PathBuf> = get_steam_libraries(&main_steam)
+        .into_iter()
+        .filter(|lib| lib.join("steamapps").is_dir())
+        .collect();
+    if reachable.is_empty() {
+        return Ok(0);
+    }
+
+    let common_prefixes: Vec<String> = reachable
+        .iter()
+        .map(|lib| {
+            let mut s = lib
+                .join("steamapps")
+                .join("common")
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_lowercase();
+            if !s.ends_with('\\') {
+                s.push('\\');
+            }
+            s
+        })
+        .collect();
+
+    let manifest_exists = |appid: &str| {
+        reachable.iter().any(|lib| {
+            lib.join("steamapps")
+                .join(format!("appmanifest_{}.acf", appid))
+                .exists()
+        })
+    };
+
+    let mut games = load_games();
+    let before = games.len();
+    games.retain(|g| {
+        let Some(appid) = g.steam_appid.as_deref() else {
+            return true;
+        };
+        let norm = g.path.replace('/', "\\").to_lowercase();
+        let in_steam_library = common_prefixes.iter().any(|pre| norm.starts_with(pre));
+        let uninstalled =
+            in_steam_library && !manifest_exists(appid) && !Path::new(&g.path).exists();
+        !uninstalled
+    });
+
+    let removed = before - games.len();
+    if removed > 0 {
+        save_games(&games)?;
+    }
+    Ok(removed)
+}
+
 pub async fn import_steam_library_games() -> Result<usize, String> {
+    // If another import is already in progress (boot + focus racing, for
+    // example), silently report "0 added" instead of running a second
+    // pipeline that would re-discover and re-count the same games.
+    if IMPORT_RUNNING.swap(true, Ordering::AcqRel) {
+        return Ok(0);
+    }
+    let _guard = ImportGuard;
+
     let mut games = load_games();
     let mut existing_appids: std::collections::HashSet<String> = games
         .iter()
@@ -339,6 +443,8 @@ pub async fn import_steam_library_games() -> Result<usize, String> {
 
     let libraries = get_steam_libraries(&main_steam);
     let mut imported_count = 0;
+    // Names as written in the Steam manifests (used to repair badly parsed names).
+    let mut acf_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     for lib in libraries {
         let steamapps = lib.join("steamapps");
@@ -359,6 +465,7 @@ pub async fn import_steam_library_games() -> Result<usize, String> {
                     let mut appid = String::new();
                     let mut installdir = String::new();
                     let mut last_played: u64 = 0;
+                    let mut state_flags: u64 = 4;
 
                     for line in content.lines() {
                         let trimmed = line.trim();
@@ -368,6 +475,8 @@ pub async fn import_steam_library_games() -> Result<usize, String> {
                             appid = extract_vdf_val(trimmed);
                         } else if trimmed.starts_with("\"installdir\"") {
                             installdir = extract_vdf_val(trimmed);
+                        } else if trimmed.starts_with("\"StateFlags\"") {
+                            state_flags = extract_vdf_val(trimmed).parse().unwrap_or(4);
                         } else if trimmed.starts_with("\"LastPlayed\"") {
                             let raw_time = extract_vdf_val(trimmed);
                             last_played = raw_time.parse().unwrap_or(0);
@@ -378,7 +487,20 @@ pub async fn import_steam_library_games() -> Result<usize, String> {
                         continue;
                     }
 
+                    // 4 = fully installed. Skip games still downloading.
+                    if state_flags & 4 == 0 {
+                        continue;
+                    }
+
                     if APPID_BLACKLIST.contains(&appid.as_str()) {
+                        continue;
+                    }
+
+                    acf_names.insert(appid.clone(), name.clone());
+
+                    // Already in the library: skip before the (slow) executable search,
+                    // so repeated automatic syncs stay fast.
+                    if existing_appids.contains(&appid) {
                         continue;
                     }
 
@@ -437,6 +559,16 @@ pub async fn import_steam_library_games() -> Result<usize, String> {
         }
     }
 
+    // Older versions cut names containing quotes (e.g. `Rideshare \`): repair them.
+    for g in games.iter_mut() {
+        if let Some(real) = g.steam_appid.as_ref().and_then(|id| acf_names.get(id)) {
+            if g.name.contains('\\') && *real != g.name {
+                g.name = real.clone();
+                updated_existing = true;
+            }
+        }
+    }
+
     if imported_count > 0 || updated_existing {
         save_games(&games)?;
     }
@@ -445,12 +577,28 @@ pub async fn import_steam_library_games() -> Result<usize, String> {
 }
 
 fn extract_vdf_val(line: &str) -> String {
-    let parts: Vec<&str> = line.split('"').collect();
-    if parts.len() >= 4 {
-        parts[3].to_string()
-    } else {
-        String::new()
+    // Line shape: "key"<ws>"value", where value may contain \" escapes.
+    let mut quoted = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (in_str, c) {
+            (false, '"') => in_str = true,
+            (true, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (true, '"') => {
+                quoted.push(std::mem::take(&mut cur));
+                in_str = false;
+            }
+            (true, c) => cur.push(c),
+            _ => {}
+        }
     }
+    quoted.get(1).cloned().unwrap_or_default()
 }
 
 fn solve_pow(challenge: &str, difficulty: usize) -> Option<String> {

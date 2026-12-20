@@ -3,7 +3,7 @@ members = [".", "appid_hook"]
 
 [package]
 name = "clemtout-launcher"
-version = "2.1.1"
+version = "2.1.2"
 description = "Clemtout Launcher Modern Rust & React Edition"
 authors = ["ClemtoutLauncher Team"]
 edition = "2024"
@@ -24,7 +24,7 @@ path = "src/bin/steam_ach_sync.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,6 +35,7 @@ dirs = "5.0"
 walkdir = "2"
 sha2 = "0.10"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
@@ -43,6 +44,7 @@ features = [
     "Win32_System_Threading",
     "Win32_System_Memory",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_Security",
 ]

@@ -9,9 +9,6 @@ use std::thread;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-pub fn ensure_onlinefix_dll() -> PathBuf {
-    crate::dll_manager::ensure_onlinefix_dll()
-}
 
 pub fn get_tools_dir() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
@@ -36,16 +33,8 @@ pub fn get_steam_dir() -> PathBuf {
 }
 
 pub fn get_photon_loader_dir() -> PathBuf {
-    let tools_dir = get_tools_dir();
-    let bundled = tools_dir.join("photon");
-    if bundled.join("Loader.exe").exists() {
-        return bundled;
-    }
-    let fallback = PathBuf::from(r"E:\photon\Loader");
-    if fallback.join("Loader.exe").exists() {
-        return fallback;
-    }
-    bundled
+    let extracted = crate::embedded::extract_all();
+    extracted.root
 }
 
 pub fn unpack_if_needed(target_exe: &Path) -> bool {
@@ -99,22 +88,15 @@ pub fn unpack_if_needed(target_exe: &Path) -> bool {
 }
 
 fn deploy_steam_environment(target_exe: &Path, working_dir: &Path, effective_appid: &str) {
+    // AppID is also propagated via SteamAppId / SteamGameId env vars in launch_with_overlay.
+    // The .txt file is still written next to steam_api64.dll because older Steamworks
+    // builds read it from the API's own directory before honoring env vars.
+    // version.dll (appid_hook) is APC-injected from the launcher runtime dir, no longer
+    // copied next to the game.
     let _ = fs::write(working_dir.join("steam_appid.txt"), effective_appid);
     if let Some(exe_dir) = target_exe.parent() {
         if exe_dir != working_dir {
             let _ = fs::write(exe_dir.join("steam_appid.txt"), effective_appid);
-        }
-    }
-
-    // Deploy native version.dll proxy for in-game achievement capturing & restart blocking
-    let tools = get_tools_dir();
-    let version_dll = tools.join("version.dll");
-    if version_dll.exists() {
-        let _ = fs::copy(&version_dll, working_dir.join("version.dll"));
-        if let Some(exe_dir) = target_exe.parent() {
-            if exe_dir != working_dir {
-                let _ = fs::copy(&version_dll, exe_dir.join("version.dll"));
-            }
         }
     }
 
@@ -180,47 +162,53 @@ pub fn launch_game_dynamic(game_id: &str, mode: &str) -> Result<String, String> 
         unpack_if_needed(path);
     }
 
-    // 3. Photon Loader check:
-    let photon_dir = get_photon_loader_dir();
-    let photon_loader_exe = photon_dir.join("Loader.exe");
+    // 3. Photon: Rust orchestration (replaces Loader.exe since phase 2).
+    if requires_photon || mode == "photon" {
+        let game_exe = Path::new(&game_path_str);
+        let args_join = game_args_str.clone();
+        let game_id_c = game_id.to_string();
+        let game_name_c = game_name_str.clone();
+        let game_path_c = game_path_str.clone();
 
-    if (requires_photon || mode == "photon") && photon_loader_exe.exists() {
-        let mut cmd = Command::new(&photon_loader_exe);
-        cmd.current_dir(&photon_dir)
-            .arg(&game_path_str)
-            .arg("--overlay")
-            .env("SteamAppId", "480")
-            .env("SteamGameId", "480")
-            .env("SteamOverlayGameId", "480")
-            .env("SteamNoAppIdCheck", "1")
-            .env("SteamEnv", "1")
-            .env("SteamClientLaunch", "1");
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Erreur Photon Loader: {}", e))?;
-
-        track_process_async(child, game_id.to_string(), game_name_str.clone(), game_path_str.clone(), "photon".to_string());
-        return Ok("Lancé avec succès via le Relais Photon P2P".to_string());
+        let real_appid = games[game_index].steam_appid.clone();
+        match crate::photon_orchestrator::launch(
+            game_exe,
+            &args_join,
+            crate::photon_orchestrator::BridgeMode::Host,
+            None,
+            real_appid.as_deref(),
+        ) {
+            Ok(orch) => {
+                track_photon_orchestration(orch, game_id_c, game_name_c, game_path_c);
+                return Ok("Lancé avec succès via le Relais Photon P2P".to_string());
+            }
+            Err(e) => {
+                eprintln!("[loader] photon_orchestrator failed: {}", e);
+                return Err(format!("Erreur Photon: {}", e));
+            }
+        }
     }
 
-    // Clean up any rogue OnlineFix.dll left in a Photon game directory
+    // Legacy clean-up: earlier builds dropped OnlineFix.dll next to Photon games.
+    // We don't do that anymore, but older installs still have it lying around.
     if requires_photon || mode == "photon" {
         let rogue_of = working_dir.join("OnlineFix.dll");
         if rogue_of.exists() {
             let _ = fs::remove_file(&rogue_of);
         }
     }
+    // Same for the old version.dll proxy: the appid hook is APC-injected now.
+    let rogue_version = working_dir.join("version.dll");
+    if rogue_version.exists() {
+        let _ = fs::remove_file(&rogue_version);
+    }
 
-    // If EOS is required, copy OnlineFix.dll to game directory if not present (NEVER for Photon games)
-    if (runtime.eos || mode == "eos") && !requires_photon && mode != "photon" {
-        let of_src = ensure_onlinefix_dll();
-        if of_src.exists() {
-            let of_dst = working_dir.join("OnlineFix.dll");
-            if !of_dst.exists() {
-                let _ = fs::copy(&of_src, &of_dst);
-            }
-        }
+    // EOS games get OnlineFix.dll APC-injected into the suspended process
+    // instead of being copied next to the exe.
+    let mut extra_dlls: Vec<PathBuf> = Vec::new();
+    if (runtime.eos || mode == "eos" || mode == "spacewar") && !requires_photon && mode != "photon" {
+        let is_64 = crate::overlay_inject::is_pe_64bit(path).unwrap_or(true);
+        extra_dlls.push(if is_64 { crate::embedded::hook_dll_path() } else { crate::embedded::hook32_dll_path() });
     }
 
     // 4. Intelligent AppID resolution:
@@ -234,7 +222,7 @@ pub fn launch_game_dynamic(game_id: &str, mode: &str) -> Result<String, String> 
         true
     } else if mode == "steam" {
         false
-    } else if is_onlinefix || configured_appid == "480" {
+    } else if is_onlinefix || runtime.eos || mode == "eos" || configured_appid == "480" {
         true
     } else {
         false
@@ -248,7 +236,12 @@ pub fn launch_game_dynamic(game_id: &str, mode: &str) -> Result<String, String> 
 
     deploy_steam_environment(path, working_dir, effective_appid);
 
+    let runtime_root = crate::embedded::extract_all().root;
+    crate::injection::write_steam_appid(&runtime_root, effective_appid);
+    let runtime_root_str = runtime_root.to_string_lossy().to_string();
+
     let env_vars = [
+        ("CLEMTOUT_RUNTIME_ROOT", runtime_root_str.as_str()),
         ("SteamAppId", effective_appid),
         ("SteamGameId", effective_appid),
         ("SteamOverlayGameId", effective_appid),
@@ -265,6 +258,7 @@ pub fn launch_game_dynamic(game_id: &str, mode: &str) -> Result<String, String> 
         &game_args_str,
         &working_dir.to_string_lossy(),
         &env_vars,
+        &extra_dlls,
     ) {
         Ok(proc) => {
             crate::overlay_inject::spawn_wait_thread(
@@ -329,6 +323,42 @@ fn track_process_async(
             ) {
                 crate::crash_handler::set_last_crash(report);
             }
+        }
+
+        if elapsed_u64 > 0 {
+            let mut games = load_games();
+            if let Some(pos) = games.iter().position(|g| g.id == game_id) {
+                games[pos].playtime += elapsed_u64;
+                let _ = save_games(&games);
+            }
+        }
+    });
+}
+
+fn track_photon_orchestration(
+    orch: crate::photon_orchestrator::Orchestration,
+    game_id: String,
+    game_name: String,
+    exe_path: String,
+) {
+    crate::discord_rpc::set_in_game(&game_name);
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let code = crate::photon_orchestrator::wait_and_cleanup(orch);
+        let elapsed_secs = start.elapsed().as_secs_f64();
+        let elapsed_u64 = elapsed_secs.round() as u64;
+
+        crate::discord_rpc::set_idle();
+
+        if let Some(report) = crate::crash_handler::evaluate_crash(
+            &game_id,
+            &game_name,
+            &exe_path,
+            "photon",
+            code,
+            elapsed_secs,
+        ) {
+            crate::crash_handler::set_last_crash(report);
         }
 
         if elapsed_u64 > 0 {

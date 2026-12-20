@@ -12,7 +12,7 @@ fn compute_sha256(bytes: &[u8]) -> String {
 }
 
 fn sanitize_toml_hooks(content: &str) -> String {
-    // Strip RecvPkt hook entry if present since unverified RVAs cause 0xC0000005 crashes
+    // Strip legacy unverified 0xABD2B0 RecvPkt entry if present from older pattern caches
     let mut result = String::new();
     let mut skipping_recv_pkt = false;
 
@@ -20,7 +20,7 @@ fn sanitize_toml_hooks(content: &str) -> String {
         if line.starts_with('[') {
             skipping_recv_pkt = false;
         }
-        if line.contains("0x836FF9F0") || line.contains("RecvPkt") {
+        if line.contains("0xABD2B0") {
             skipping_recv_pkt = true;
             continue;
         }
@@ -73,7 +73,7 @@ pub fn ensure_signatures_resolved(steam_path: &Path) {
                     let _ = fs::write(&toml_path, sanitized);
                 }
             } else if let Ok(content) = fs::read_to_string(&toml_path) {
-                if content.contains("RecvPkt") || content.contains("0x836FF9F0") {
+                if content.contains("0xABD2B0") {
                     let sanitized = sanitize_toml_hooks(&content);
                     let _ = fs::write(&toml_path, sanitized);
                 }

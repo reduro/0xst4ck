@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clemtout Launcher</title>
+</head>
+<body data-tauri-drag-region>
+  <main class="splash" data-tauri-drag-region>
+    <div class="splash-bg" id="bg"></div>
+    <div class="splash-shade"></div>
+    <div class="splash-brand">
+      <img class="splash-logo" src="/favicon.ico" alt="" />
+      <div>
+        <h1 class="splash-name">Clemtout</h1>
+        <div class="splash-sub">Launcher</div>
+      </div>
+    </div>
+    <div class="splash-status" id="status">Démarrage…</div>
+    <div class="progress"><div class="progress-fill" id="progress"></div></div>
+  </main>
+  <script type="module" src="/src/splash.ts"></script>
+</body>
+</html>

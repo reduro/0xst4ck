@@ -1,0 +1,25 @@
+"AppWorkshop"
+{
+	"appid"		"227300"
+	"SizeOnDisk"		"0"
+	"NeedsUpdate"		"0"
+	"NeedsDownload"		"1"
+	"TimeLastUpdated"		"0"
+	"TimeLastFullCheck"		"0"
+	"TimeLastAppRan"		"0"
+	"LastBuildID"		"0"
+	"WorkshopItemsInstalled"
+	{
+	}
+	"WorkshopItemDetails"
+	{
+		"3833078386"
+		{
+			"manifest"		"7553269095529743811"
+			"timeupdated"		"1793726997"
+			"timetouched"		"1794140705"
+			"latest_timeupdated"		"1793726997"
+			"latest_manifest"		"7553269095529743811"
+		}
+	}
+}

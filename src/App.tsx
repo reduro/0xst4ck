@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { emitTo, listen } from "@tauri-apps/api/event";
+import { BootProgress, BootStepId, BootStepState, TIMEOUT, withTimeout } from "./boot";
 
 import {
 
@@ -15,6 +17,8 @@ import {
   Settings as SettingsIcon,
 
   Search,
+
+  BookOpen,
 
   Trash2,
 
@@ -34,9 +38,7 @@ import {
 
   RefreshCw,
 
-  CheckSquare,
 
-  Square,
 
   ArrowLeft,
 
@@ -48,14 +50,28 @@ import {
 
   Trophy,
   Zap,
-  RotateCcw
+  RotateCcw,
+  Calendar,
+  Languages,
+  Server,
+  MessageCircle,
+  Database,
+  Activity,
+  CheckCircle2,
+  XCircle,
+  AlertCircle
 } from "lucide-react";
 
+import { SteamLibraryApp } from "./types";
 import { Game, Settings, SteamSearchResult, DllSyncResult, NetworkRuntime, LuaConfigFile, UpdateInfo, CrashReport, OpenSteamToolStatus, GameAchievementsSummary } from "./types";
 
 import { translations, Language } from "./i18n";
 
 import "./App.css";
+import "./theme-glass.css";
+import { WindowControls, AppVersion } from "./WindowControls";
+import { GameCard } from "./GameCard";
+import { GuidePage } from "./GuidePage";
 
 
 
@@ -81,7 +97,9 @@ export default function App() {
 
     auto_unpack: true,
 
-    auto_copy_hooks: true
+    auto_copy_hooks: true,
+
+    db_contribute_enabled: true
 
   });
 
@@ -91,11 +109,68 @@ export default function App() {
 
   const t = translations[lang] || translations.fr;
 
-  const [activeTab, setActiveTab] = useState<"home" | "library" | "generate" | "settings">("home");
+  const [activeTab, setActiveTab] = useState<"home" | "library" | "generate" | "guide" | "settings" | "diagnostic">("home");
+
+  // --- Diagnostic tab state ---
+  type TestVerdict = "running" | "handedoff" | "crashed" | "earlyexit" | "diagnosedfail" | "launchfailed";
+  interface TestReport {
+    game_id: string;
+    game_name: string;
+    verdict: TestVerdict;
+    elapsed_secs: number;
+    exit_code: number | null;
+    exit_code_hex: string | null;
+    crash_category: string | null;
+    diagnostic: string | null;
+    matched_signatures: string[];
+    unity_crash_handler_seen: boolean;
+    log_tail: string | null;
+    log_source: string | null;
+  }
+  interface SourceHealth {
+    key: string;
+    label: string;
+    url_template: string;
+    reachable: boolean;
+    latency_ms: number | null;
+    http_status: number | null;
+    probed_at: number;
+  }
+  interface HealthReport {
+    sources: SourceHealth[];
+    current_server: string;
+    recommended: string | null;
+  }
+  const [diagnosticRunning, setDiagnosticRunning] = useState(false);
+  const [diagnosticResults, setDiagnosticResults] = useState<TestReport[]>([]);
+  const [diagnosticCurrentGame, setDiagnosticCurrentGame] = useState<string | null>(null);
+  const [diagnosticTimeout, setDiagnosticTimeout] = useState<number>(20);
+  const [manifestHealth, setManifestHealth] = useState<HealthReport | null>(null);
+  const [manifestHealthLoading, setManifestHealthLoading] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
 
-  const [filterMode, setFilterMode] = useState<"all" | "recent" | "photon" | "eos">("all");
+  const [filterMode, setFilterMode] = useState<"all" | "recent" | "photon" | "eos" | "uninstalled">("all");
+
+  // Steam library games that are not installed (local Steam cache, no network)
+  const [uninstalledGames, setUninstalledGames] = useState<SteamLibraryApp[]>([]);
+
+  const bannersDirRef = useRef<string>("");
+
+  // Hero background + logo for the game details page (local Steam cache)
+  // Portrait covers available locally (<appid>_capsule.jpg)
+  const [capsules, setCapsules] = useState<Set<string>>(new Set());
+
+  const coverFor = (appid?: string | null) =>
+    appid && capsules.has(`${appid}_capsule.jpg`) ? bannerSrc(`${appid}_capsule.jpg`) : undefined;
+
+  const [gameArt, setGameArt] = useState<{ hero?: string | null; logo?: string | null } | null>(null);
+
+  // Banners are served straight from disk via the asset protocol (no base64 over IPC).
+  const bannerSrc = (filename?: string | null) =>
+    filename && bannersDirRef.current
+      ? convertFileSrc(bannersDirRef.current + "\\" + filename)
+      : "";
 
   const [bannerImages, setBannerImages] = useState<Record<string, string>>({});
 
@@ -372,15 +447,190 @@ export default function App() {
 
 
 
+  const loadUninstalled = async () => {
+    try {
+      setUninstalledGames(await invoke<SteamLibraryApp[]>("get_uninstalled_steam_games"));
+    } catch (err) {
+      console.warn("Could not read Steam library:", err);
+    }
+  };
+
+  // AUTO STEAM SYNC state (shared with the boot sequence below)
+  const steamSyncRunning = useRef(false);
+  const lastSteamSync = useRef(0);
+
+  // BOOT SEQUENCE: runs behind the splash screen, reporting each step to it,
+  // installs a launcher update if one exists, then reveals the main window.
+  const bootStarted = useRef(false);
+
   useEffect(() => {
+    if (bootStarted.current) return;
+    bootStarted.current = true;
 
-    loadAll();
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    // Each step stays on screen at least this long, so it can be read.
+    const STEP_MIN_MS = 650;
+    const paced = async <T,>(work: Promise<T>): Promise<T> => {
+      const [result] = await Promise.all([work, sleep(STEP_MIN_MS)]);
+      return result;
+    };
 
-    loadSteamConfig();
+    const progress: BootProgress = { steps: {}, details: {}, status: "Démarrage…" };
+    const push = () => emitTo("splashscreen", "splash:progress", progress).catch(() => {});
+    const step = (id: BootStepId, state: BootStepState, detail?: string, status?: string) => {
+      progress.steps[id] = state;
+      if (detail !== undefined) progress.details[id] = detail;
+      if (status !== undefined) progress.status = status;
+      push();
+    };
 
-    checkDllIntegrity();
+    // Wait until the splash is listening, so no step is missed.
+    let markReady = () => {};
+    const splashReady = new Promise<void>((r) => (markReady = r));
+    const unlistenReady = listen("splash:ready", () => {
+      push();
+      markReady();
+    });
 
+    (async () => {
+      await withTimeout(splashReady, 2000);
+
+      // 1. Updates: download + install automatically when a new version exists
+      step("update", "active", "", "Recherche de mises à jour…");
+      const savedSettings = await invoke<Settings>("get_settings").catch(() => null);
+      const info = await paced(withTimeout(checkForUpdates(false, savedSettings?.github_repo), 6000));
+      if (info === TIMEOUT || info === null) {
+        step("update", "warn", "Hors ligne", "Impossible de vérifier les mises à jour");
+        await sleep(500);
+      } else if (info.update_available && (info.exe_download_url || info.download_url)) {
+        step("update", "active", "", `Téléchargement de la mise à jour v${info.latest_version}…`);
+        try {
+          const mode = await invoke<string>("apply_launcher_update", {
+            exeUrl: info.exe_download_url ?? null,
+            setupUrl: info.download_url ?? null,
+          });
+          step(
+            "update",
+            "done",
+            "",
+            mode === "restart"
+              ? `Redémarrage sur la v${info.latest_version}…`
+              : "Ouverture de l'installeur…"
+          );
+          return; // The launcher restarts on the new version.
+        } catch (err) {
+          step("update", "warn", "", `Mise à jour impossible : ${err}`);
+          await sleep(2200);
+        }
+      } else {
+        step("update", "done", "À jour", "Le launcher est à jour");
+        await sleep(350);
+      }
+
+      // 2. Components (DLLs / hooks)
+      step("components", "active", "", "Vérification des composants…");
+      const dll = await paced(withTimeout(checkDllIntegrity(), 8000));
+      step("components", dll === TIMEOUT ? "warn" : "done", dll === TIMEOUT ? "Lent, continue" : "OK");
+      loadSteamConfig();
+
+      // 3. Steam sync: artwork, removed games, newly installed games
+      step("steam", "active", "", "Synchronisation de Steam…");
+      steamSyncRunning.current = true;
+      lastSteamSync.current = Date.now();
+      const sync = (async () => {
+        await invoke("backfill_steam_banners").catch(() => {});
+        const removed = await invoke<number>("prune_uninstalled_steam_games").catch(() => 0);
+        const added = await invoke<number>("import_steam_games").catch(() => 0);
+        return { removed, added };
+      })().finally(() => {
+        steamSyncRunning.current = false;
+      });
+      const synced = await paced(withTimeout(sync, 10000));
+      if (synced === TIMEOUT) {
+        // Keep going: the import finishes in the background.
+        step("steam", "warn", "Continue en arrière-plan");
+        sync.then(({ added }) => {
+          if (added > 0) loadAll();
+        });
+      } else {
+        const parts = [];
+        if (synced.added) parts.push(`${synced.added} ajouté(s)`);
+        if (synced.removed) parts.push(`${synced.removed} retiré(s)`);
+        step("steam", "done", parts.join(", "), parts.length ? `Steam : ${parts.join(", ")}` : undefined);
+      }
+
+      // 4. Library (installed + not installed)
+      step("library", "active", "", "Chargement de la bibliothèque…");
+      bannersDirRef.current = await invoke<string>("get_banners_dir_path").catch(() => "");
+      await paced(Promise.all([loadAll(), loadUninstalled()]));
+      step("library", "done", "", "Prêt !");
+      await sleep(450);
+
+      unlistenReady.then((fn) => fn());
+      invoke("close_splashscreen").catch(() => {});
+    })();
   }, []);
+
+
+
+  // AUTO STEAM SYNC: silently picks up newly installed Steam games
+  // at startup and whenever the window regains focus (max once per minute).
+  useEffect(() => {
+    const autoSyncSteam = async () => {
+      if (steamSyncRunning.current) return;
+      if (Date.now() - lastSteamSync.current < 60_000) return;
+      steamSyncRunning.current = true;
+      lastSteamSync.current = Date.now();
+      try {
+        const removed = await invoke<number>("prune_uninstalled_steam_games");
+        const count = await invoke<number>("import_steam_games");
+        const notices: string[] = [];
+        if (count > 0) notices.push(`${count} nouveau(x) jeu(x) Steam ajouté(s)`);
+        if (removed > 0) notices.push(`${removed} jeu(x) désinstallé(s) retiré(s)`);
+        if (notices.length > 0) {
+          setToastNotice(notices.join(" · "));
+          setTimeout(() => setToastNotice(null), 3500);
+        }
+        loadUninstalled();
+        if (count > 0) {
+          loadAll();
+        } else {
+          // Only refresh the game list (playtime / last played) so unsaved
+          // edits elsewhere, e.g. in Settings, are not overwritten.
+          const list = await invoke<Game[]>("get_games");
+          setGames(list);
+          // Leave the details page if the game shown there was just removed.
+          setInspectGame((prev) => (prev && !list.some((g) => g.id === prev.id) ? null : prev));
+        }
+      } catch (err) {
+        console.warn("Auto Steam sync failed:", err);
+      } finally {
+        steamSyncRunning.current = false;
+      }
+    };
+
+    window.addEventListener("focus", autoSyncSteam);
+    // Also re-check periodically, e.g. while a Steam download finishes.
+    const timer = setInterval(autoSyncSteam, 60_000);
+    return () => {
+      window.removeEventListener("focus", autoSyncSteam);
+      clearInterval(timer);
+    };
+  }, []);
+
+  // Load hero/logo artwork when opening a game's page.
+  useEffect(() => {
+    setGameArt(null);
+    const appid = inspectGame?.steam_appid;
+    if (!appid) return;
+    let cancelled = false;
+    invoke<{ hero?: string | null; logo?: string | null }>("get_game_artwork", { appid })
+      .then((art) => !cancelled && setGameArt(art))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectGame?.steam_appid]);
 
 
 
@@ -510,31 +760,19 @@ export default function App() {
 
 
 
+      if (!bannersDirRef.current) {
+        bannersDirRef.current = await invoke<string>("get_banners_dir_path");
+      }
+
+      invoke<string[]>("list_capsules")
+        .then((list) => setCapsules(new Set(list)))
+        .catch(() => {});
+
       const banners: Record<string, string> = {};
 
-      await Promise.all(
-
-        gamesList.map(async (g) => {
-
-          if (g.banner) {
-
-            try {
-
-              const b64 = await invoke<string>("get_banner_image", { filename: g.banner });
-
-              banners[g.banner] = b64;
-
-            } catch {
-
-              // ignore
-
-            }
-
-          }
-
-        })
-
-      );
+      for (const g of gamesList) {
+        if (g.banner) banners[g.banner] = bannerSrc(g.banner);
+      }
 
       setBannerImages(banners);
 
@@ -561,6 +799,8 @@ export default function App() {
       setIsImportingSteam(true);
 
       setToastNotice("Analyse des bibliothèques Steam en cours...");
+
+      await invoke<number>("prune_uninstalled_steam_games");
 
       const count = await invoke<number>("import_steam_games");
 
@@ -1563,17 +1803,11 @@ export default function App() {
 
 
 
-  // Updater check on mount
-
-  useEffect(() => {
-
-    checkForUpdates(false);
-
-  }, []);
+  // Updater: checked during the boot sequence (splash screen).
 
 
 
-  const checkForUpdates = async (showNotice = true) => {
+  const checkForUpdates = async (showNotice = true, repoOverride?: string | null): Promise<UpdateInfo | null> => {
 
     try {
 
@@ -1581,7 +1815,7 @@ export default function App() {
 
       const info = await invoke<UpdateInfo>("check_launcher_update", {
 
-        repo: settings.github_repo || "reduro/0xst4ck"
+        repo: repoOverride || settings.github_repo || "reduro/0xst4ck"
 
       });
 
@@ -1599,6 +1833,8 @@ export default function App() {
 
       }
 
+      return info;
+
     } catch (err) {
 
       if (showNotice) {
@@ -1608,6 +1844,8 @@ export default function App() {
         setTimeout(() => setToastNotice(null), 4000);
 
       }
+
+      return null;
 
     } finally {
 
@@ -1717,6 +1955,29 @@ export default function App() {
 
 
 
+  const heroGame = recentGames[0] ?? null;
+
+  const playedThisWeek = useMemo(() => {
+    const weekAgo = Date.now() / 1000 - 7 * 24 * 3600;
+    return games.filter((g) => (g.last_played || 0) > weekAgo).length;
+  }, [games]);
+
+  // Hero background + logo of the last played game (home page)
+  const [homeArt, setHomeArt] = useState<{ hero?: string | null; logo?: string | null } | null>(null);
+
+  useEffect(() => {
+    setHomeArt(null);
+    const appid = heroGame?.steam_appid;
+    if (!appid) return;
+    let cancelled = false;
+    invoke<{ hero?: string | null; logo?: string | null }>("get_game_artwork", { appid })
+      .then((art) => !cancelled && setHomeArt(art))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [heroGame?.steam_appid]);
+
   const photonGames = useMemo(() => {
 
     return games.filter((g) => g.requires_photon || g.network_runtime?.photon);
@@ -1749,6 +2010,8 @@ export default function App() {
 
         if (filterMode === "eos") return g.network_runtime?.eos;
 
+        if (filterMode === "uninstalled") return false;
+
         return true;
 
       })
@@ -1762,6 +2025,24 @@ export default function App() {
       });
 
   }, [games, searchQuery, filterMode]);
+
+  const filteredUninstalled = useMemo(() => {
+    if (filterMode !== "all" && filterMode !== "uninstalled") return [];
+    const q = searchQuery.toLowerCase();
+    return uninstalledGames.filter((g) => g.name.toLowerCase().includes(q));
+  }, [uninstalledGames, searchQuery, filterMode]);
+
+  const handleInstallSteam = async (app: SteamLibraryApp) => {
+    try {
+      await invoke("install_steam_game", { appid: app.appid });
+      setToastNotice(`Choisis le disque d'installation de « ${app.name} » dans la fenêtre Steam.`);
+      // Next focus / tick re-checks right away so the game shows up once installed.
+      lastSteamSync.current = 0;
+    } catch (err) {
+      setToastNotice(`Erreur : ${err}`);
+    }
+    setTimeout(() => setToastNotice(null), 4500);
+  };
 
 
 
@@ -1849,7 +2130,7 @@ export default function App() {
 
       <aside className="sidebar">
 
-        <div className="brand">
+        <div className="brand" data-tauri-drag-region>
 
           <img src="/favicon.ico" alt="Logo" className="brand-logo" />
 
@@ -1857,7 +2138,7 @@ export default function App() {
 
             <div className="brand-name">Clemtout</div>
 
-            <div className="brand-sub">Launcher v2.0</div>
+            <div className="brand-sub">Launcher <AppVersion /></div>
 
           </div>
 
@@ -1941,6 +2222,50 @@ export default function App() {
 
           <button
 
+            className={`nav-item ${activeTab === "guide" && !inspectGame ? "active" : ""}`}
+
+            onClick={() => {
+
+              setInspectGame(null);
+
+              setActiveTab("guide");
+
+            }}
+
+          >
+
+            <BookOpen size={18} />
+
+            <span>{t.nav.guide}</span>
+
+          </button>
+
+
+
+          <button
+
+            className={`nav-item ${activeTab === "diagnostic" && !inspectGame ? "active" : ""}`}
+
+            onClick={() => {
+
+              setInspectGame(null);
+
+              setActiveTab("diagnostic");
+
+            }}
+
+          >
+
+            <Activity size={18} />
+
+            <span>Diagnostic</span>
+
+          </button>
+
+
+
+          <button
+
             className={`nav-item ${activeTab === "settings" && !inspectGame ? "active" : ""}`}
 
             onClick={() => {
@@ -1975,9 +2300,9 @@ export default function App() {
 
         {/* TOPBAR */}
 
-        <header className="topbar">
+        <header className="topbar" data-tauri-drag-region>
 
-          <div className="topbar-title">
+          <div className="topbar-title" data-tauri-drag-region>
 
             {inspectGame ? (
 
@@ -1993,6 +2318,9 @@ export default function App() {
 
                 {activeTab === "generate" && t.topbar.generate}
 
+                {activeTab === "guide" && t.topbar.guide}
+
+                {activeTab === "diagnostic" && "Diagnostic"}
                 {activeTab === "settings" && t.topbar.settings}
 
               </>
@@ -2003,6 +2331,7 @@ export default function App() {
 
 
 
+          <WindowControls />
           </header>
 
 
@@ -2033,89 +2362,89 @@ export default function App() {
 
             <div className="page active details-view">
 
-              <button className="btn-back" onClick={() => setInspectGame(null)}>
+              {/* HERO: Steam artwork + logo, play button and quick stats */}
+              <section className="game-hero">
+                <div
+                  className="game-hero-bg"
+                  style={{
+                    backgroundImage: (() => {
+                      const src = gameArt?.hero
+                        ? bannerSrc(gameArt.hero)
+                        : inspectGame.banner
+                        ? bannerImages[inspectGame.banner]
+                        : "";
+                      return src ? `url("${src}")` : undefined;
+                    })(),
+                  }}
+                />
+                <div className="game-hero-shade" />
 
-                <ArrowLeft size={16} />
+                <button className="btn-back hero-back" onClick={() => setInspectGame(null)}>
+                  <ArrowLeft size={16} />
+                  <span>{t.actions.back}</span>
+                </button>
 
-                <span>{t.actions.back}</span>
+                <div className="game-hero-content">
+                  {gameArt?.logo ? (
+                    <img className="game-hero-logo" src={bannerSrc(gameArt.logo)} alt={inspectGame.name} />
+                  ) : (
+                    <h1 className="details-heading game-hero-title">{inspectGame.name}</h1>
+                  )}
 
-              </button>
-
-
-
-              <h1 className="details-heading">{inspectGame.name}</h1>
-
-
-
-              <div className="details-columns">
-
-                {/* LEFT COLUMN: BANNER & PLAY */}
-
-                <div className="details-col-left">
-
-                  <div className="details-banner-box">
-
-                    {inspectGame.banner && bannerImages[inspectGame.banner] ? (
-
-                      <img src={bannerImages[inspectGame.banner]} alt={inspectGame.name} />
-
-                    ) : (
-
-                      <div className="details-banner-fallback">
-
-                        <Gamepad2 size={48} />
-
-                        <span>{inspectGame.name}</span>
-
-                      </div>
-
-                    )}
-
-                  </div>
-
-
-
-                  <div className="details-launch-buttons">
-
+                  <div className="game-hero-bar">
                     <button
-
-                      className="btn-launch-primary"
-
+                      className="btn-launch-primary hero-play"
                       onClick={() => handleLaunchGame(inspectGame, "spacewar")}
-
                       disabled={launchingGameId === inspectGame.id}
-
-                      style={{ width: "100%", justifyContent: "center", padding: "14px 24px", fontSize: "16px" }}
-
                     >
-
                       <Play fill="white" size={20} />
-
                       <span>{t.actions.play}</span>
-
                     </button>
 
-                  </div>
-
-
-
-                  <div className="details-stat-card">
-
-                    <Clock size={20} className="stat-clock-icon" />
-
-                    <div>
-
-                      <div className="stat-card-label">{t.gameDetails.totalPlaytime}</div>
-
-                      <div className="stat-card-value">{formatPlaytime(inspectGame.playtime)}</div>
-
+                    <div className="hero-stat">
+                      <Clock size={16} />
+                      <div>
+                        <span className="hero-stat-label">{t.gameDetails.totalPlaytime}</span>
+                        <span className="hero-stat-value">{formatPlaytime(inspectGame.playtime)}</span>
+                      </div>
                     </div>
 
+                    {(inspectGame.last_played || 0) > 0 && (
+                      <div className="hero-stat">
+                        <Calendar size={16} />
+                        <div>
+                          <span className="hero-stat-label">Dernière session</span>
+                          <span className="hero-stat-value">
+                            {new Date(inspectGame.last_played * 1000).toLocaleDateString(lang, {
+                              day: "numeric",
+                              month: "short",
+                              year: "numeric",
+                            })}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <span
+                      className={`runtime-tag hero-runtime ${
+                        inspectGame.requires_photon || inspectGame.network_runtime?.photon
+                          ? "photon-tag"
+                          : inspectGame.network_runtime?.eos
+                          ? "eos-tag"
+                          : "spacewar-tag"
+                      }`}
+                    >
+                      {inspectGame.requires_photon || inspectGame.network_runtime?.photon
+                        ? "Photon P2P"
+                        : inspectGame.network_runtime?.eos
+                        ? "Epic Games (EOS)"
+                        : "Steam 480"}
+                    </span>
                   </div>
-
                 </div>
+              </section>
 
-
+              <div className="details-columns">
 
                 {/* RIGHT COLUMN: PATH & DIAGNOSTICS */}
 
@@ -2301,7 +2630,7 @@ export default function App() {
 
                   {/* LUA & MANIFEST CONFIGURATION */}
 
-                  <div className="details-card">
+                  <div className="details-card lua-card">
 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
 
@@ -2395,7 +2724,7 @@ export default function App() {
 
                                       border: "none",
 
-                                      color: "#38bdf8",
+                                      color: "var(--accent)",
 
                                       fontSize: "11px",
 
@@ -2483,7 +2812,7 @@ export default function App() {
 
                               className="btn-toolbar"
 
-                              style={{ alignSelf: "flex-start", padding: "8px 16px", background: "#3b82f6", color: "white" }}
+                              style={{ alignSelf: "flex-start", padding: "8px 16px", background: "var(--accent-strong)", color: "white" }}
 
                               onClick={handleUpdateManifest}
 
@@ -2515,7 +2844,7 @@ export default function App() {
 
                                 background: "#0d1117",
 
-                                color: "#58a6ff",
+                                color: "var(--accent)",
 
                                 fontFamily: "monospace",
 
@@ -2603,7 +2932,7 @@ export default function App() {
 
                       {achievementsSummary && (
 
-                        <div style={{ fontSize: "13px", fontWeight: "bold", color: "#00c6ff" }}>
+                        <div style={{ fontSize: "13px", fontWeight: "bold", color: "var(--accent)" }}>
 
                           {achievementsSummary.percentage}%
 
@@ -2736,7 +3065,7 @@ export default function App() {
                                       className={`achievement-icon-img ${!ach.unlocked ? "locked" : ""}`}
                                     />
                                   ) : (
-                                    <Trophy size={20} color={ach.unlocked ? "#00ff80" : "#666"} />
+                                    <Trophy size={20} color={ach.unlocked ? "#34d399" : "#666"} />
                                   )}
                                 </div>
                                 <div className="achievement-info">
@@ -2772,6 +3101,26 @@ export default function App() {
 
                   <div className="details-danger-zone">
 
+                    {inspectGame.steam_appid && /[\\/]steamapps[\\/]common[\\/]/i.test(inspectGame.path) && (
+                      <button
+                        className="btn-delete-game"
+                        onClick={async () => {
+                          try {
+                            await invoke("uninstall_steam_game", { appid: inspectGame.steam_appid });
+                            setToastNotice("Confirme la désinstallation dans Steam. Le jeu disparaîtra du launcher ensuite.");
+                            // Re-check as soon as the user comes back to the launcher.
+                            lastSteamSync.current = 0;
+                          } catch (err) {
+                            setToastNotice(`Erreur : ${err}`);
+                          }
+                          setTimeout(() => setToastNotice(null), 4500);
+                        }}
+                      >
+                        <Download size={15} style={{ transform: "rotate(180deg)" }} />
+                        <span>{t.actions.uninstallSteam}</span>
+                      </button>
+                    )}
+
                     <button
 
                       className="btn-delete-game"
@@ -2801,188 +3150,169 @@ export default function App() {
               {/* TAB 1: ACCUEIL (HOME) */}
 
               {activeTab === "home" && (
-
-                <div className="page active">
-
-                  <h1 className="page-heading">{t.home.welcomeTitle}</h1>
-
-
-
-                  <div className="home-stats-grid">
-
-                    <div className="stat-card">
-
-                      <div className="stat-card-title">
-
-                        <Gamepad2 size={20} className="icon-blue" />
-
-                        <span>{t.home.statsTitle}</span>
-
-                      </div>
-
-                      <div className="stat-card-values">
-
-                        <div className="stat-num-box">
-
-                          <div className="stat-big-val">{games.length}</div>
-
-                          <div className="stat-sub-lbl">{t.home.totalGames}</div>
-
-                        </div>
-
-                        <div className="stat-num-box">
-
-                          <div className="stat-big-val">{totalPlaytimeHours}h</div>
-
-                          <div className="stat-sub-lbl">{t.home.totalPlaytime}</div>
-
-                        </div>
-
-                      </div>
-
-                    </div>
-
-
-
-                    <div className="stat-card sync-box">
-
-                      <div className="stat-card-title">
-
-                        <Download size={20} className="icon-blue" />
-
-                        <span>{t.home.importSteam}</span>
-
-                      </div>
-
-                      <p className="sync-desc">
-
-                        {t.home.welcomeSubtitle}
-
-                      </p>
-
-                      <button
-
-                        className="btn-toolbar"
-
-                        onClick={handleImportSteam}
-
-                        disabled={isImportingSteam}
-
-                      >
-
-                        <Download size={16} />
-
-                        <span>{isImportingSteam ? t.home.importingSteam : t.home.importSteam}</span>
-
-                      </button>
-
-                    </div>
-
-                  </div>
-
-
-
-                  {recentGames.length > 0 && (
-
-                    <div className="home-section">
-
-                      <h2 className="section-title">
-
-                        <Clock size={18} />
-
-                        <span>{t.home.recentGames}</span>
-
-                      </h2>
-
-                      <div className="games-grid">
-
-                        {recentGames.map((game) => {
-
-                          const hasBanner = game.banner && bannerImages[game.banner];
-
-                          return (
-
-                            <div
-
-                              key={`recent-${game.id}`}
-
-                              className="game-card"
-
-                              onClick={() => handleOpenDrawer(game)}
-
-                            >
-
-                              <div className="game-banner">
-
-                                {hasBanner ? (
-
-                                  <img src={bannerImages[game.banner!]} alt={game.name} loading="lazy" />
-
-                                ) : (
-
-                                  <span className="no-banner">{game.name.substring(0, 2).toUpperCase()}</span>
-
-                                )}
-
-                                <div className="play-circle-overlay">
-
-                                  <div
-
-                                    className="play-circle-btn"
-
-                                    onClick={(e) => {
-
-                                      e.stopPropagation();
-
-                                      handleLaunchGame(game);
-
-                                    }}
-
-                                    title={`Lancer ${game.name}`}
-
-                                  >
-
-                                    <Play fill="white" size={24} />
-
-                                  </div>
-
-                                </div>
-
-                              </div>
-
-                              <div className="game-info">
-
-                                <h3 title={game.name}>{game.name}</h3>
-
-                                <div className="playtime">
-
-                                  <Clock size={13} />
-
-                                  <span>{formatPlaytime(game.playtime)}</span>
-
-                                  
-
-                                </div>
-
-                              </div>
-
+                <div className="page active home-page">
+                  {/* HERO: continue the last played game */}
+                  {heroGame ? (
+                    <section className="home-hero" onClick={() => handleOpenDrawer(heroGame)}>
+                      <div
+                        className="home-hero-bg"
+                        style={{
+                          backgroundImage: (() => {
+                            const src = homeArt?.hero
+                              ? bannerSrc(homeArt.hero)
+                              : heroGame.banner
+                              ? bannerImages[heroGame.banner]
+                              : "";
+                            return src ? `url("${src}")` : undefined;
+                          })(),
+                        }}
+                      />
+                      <div className="home-hero-shade" />
+                      <div className="home-hero-content">
+                        <span className="home-hero-eyebrow">Reprendre</span>
+                        {homeArt?.logo ? (
+                          <img className="home-hero-logo" src={bannerSrc(homeArt.logo)} alt={heroGame.name} />
+                        ) : (
+                          <h1 className="home-hero-title">{heroGame.name}</h1>
+                        )}
+                        <div className="home-hero-bar">
+                          <button
+                            className="btn-launch-primary hero-play"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLaunchGame(heroGame);
+                            }}
+                            disabled={launchingGameId === heroGame.id}
+                          >
+                            <Play fill="white" size={18} />
+                            <span>{t.actions.play}</span>
+                          </button>
+                          <div className="hero-stat">
+                            <Clock size={16} />
+                            <div>
+                              <span className="hero-stat-label">{t.gameDetails.totalPlaytime}</span>
+                              <span className="hero-stat-value">{formatPlaytime(heroGame.playtime)}</span>
                             </div>
-
-                          );
-
-                        })}
-
+                          </div>
+                          <div className="hero-stat">
+                            <Calendar size={16} />
+                            <div>
+                              <span className="hero-stat-label">Dernière session</span>
+                              <span className="hero-stat-value">
+                                {new Date(heroGame.last_played * 1000).toLocaleDateString(lang, {
+                                  day: "numeric",
+                                  month: "short",
+                                })}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
                       </div>
-
-                    </div>
-
+                    </section>
+                  ) : (
+                    <section className="home-hero home-hero-empty">
+                      <div className="home-hero-shade" />
+                      <div className="home-hero-content">
+                        <span className="home-hero-eyebrow">Clemtout Launcher</span>
+                        <h1 className="home-hero-title">{t.home.welcomeTitle}</h1>
+                        <p className="home-hero-sub">{t.home.welcomeSubtitle}</p>
+                      </div>
+                    </section>
                   )}
 
+                  {/* STATS */}
+                  <div className="home-stats">
+                    <div className="home-stat">
+                      <span className="home-stat-icon"><Gamepad2 size={18} /></span>
+                      <div>
+                        <div className="home-stat-value">{games.length}</div>
+                        <div className="home-stat-label">Jeux installés</div>
+                      </div>
+                    </div>
+                    <div className="home-stat">
+                      <span className="home-stat-icon"><Clock size={18} /></span>
+                      <div>
+                        <div className="home-stat-value">{totalPlaytimeHours} h</div>
+                        <div className="home-stat-label">{t.home.totalPlaytime}</div>
+                      </div>
+                    </div>
+                    <div className="home-stat">
+                      <span className="home-stat-icon"><Download size={18} /></span>
+                      <div>
+                        <div className="home-stat-value">{uninstalledGames.length}</div>
+                        <div className="home-stat-label">Non installés</div>
+                      </div>
+                    </div>
+                    <div className="home-stat">
+                      <span className="home-stat-icon"><Calendar size={18} /></span>
+                      <div>
+                        <div className="home-stat-value">{playedThisWeek}</div>
+                        <div className="home-stat-label">Joués cette semaine</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* QUICK ACTIONS */}
+                  <div className="home-actions">
+                    <button className="home-action" onClick={handleImportSteam} disabled={isImportingSteam}>
+                      <span className="home-action-icon"><RefreshCw size={18} className={isImportingSteam ? "spin" : ""} /></span>
+                      <span className="home-action-text">
+                        <strong>{isImportingSteam ? t.home.importingSteam : "Synchroniser Steam"}</strong>
+                        <span>Ajoute tes nouveaux jeux installés</span>
+                      </span>
+                    </button>
+                    <button className="home-action" onClick={handleOpenAddModal}>
+                      <span className="home-action-icon"><Plus size={18} /></span>
+                      <span className="home-action-text">
+                        <strong>{t.home.addGameManual}</strong>
+                        <span>Un jeu hors Steam, avec son .exe</span>
+                      </span>
+                    </button>
+                    <button
+                      className="home-action"
+                      onClick={() => {
+                        setInspectGame(null);
+                        setActiveTab("library");
+                      }}
+                    >
+                      <span className="home-action-icon"><Layers size={18} /></span>
+                      <span className="home-action-text">
+                        <strong>{t.nav.library}</strong>
+                        <span>{games.length + uninstalledGames.length} jeux au total</span>
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* RECENTLY PLAYED (hero excluded) */}
+                  {recentGames.length > 1 && (
+                    <div className="home-section">
+                      <h2 className="section-title">
+                        <Clock size={18} />
+                        <span>{t.home.recentGames}</span>
+                      </h2>
+                      <div className="games-grid home-recent-grid">
+                        {recentGames.slice(1).map((game) => (
+                          <GameCard
+                            key={`recent-${game.id}`}
+                            name={game.name}
+                            cover={coverFor(game.steam_appid)}
+                            banner={game.banner ? bannerImages[game.banner] : undefined}
+                            meta={
+                              <>
+                                <Clock size={12} />
+                                <span>{formatPlaytime(game.playtime)}</span>
+                              </>
+                            }
+                            onOpen={() => handleOpenDrawer(game)}
+                            onPrimary={() => handleLaunchGame(game)}
+                            primaryLabel={`${t.actions.play} ${game.name}`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-
               )}
-
-
 
               {/* TAB 2: BIBLIOTHÈQUE */}
 
@@ -3024,7 +3354,7 @@ export default function App() {
 
                       >
 
-                        {t.library.filterAll} ({games.length})
+                        {t.library.filterAll} ({games.length + uninstalledGames.length})
 
                       </button>
 
@@ -3070,6 +3400,15 @@ export default function App() {
 
                         </button>
 
+                      )}
+
+                      {uninstalledGames.length > 0 && (
+                        <button
+                          className={`filter-btn ${filterMode === "uninstalled" ? "active" : ""}`}
+                          onClick={() => setFilterMode("uninstalled")}
+                        >
+                          {t.library.filterUninstalled} ({uninstalledGames.length})
+                        </button>
                       )}
 
                     </div>
@@ -3146,7 +3485,7 @@ export default function App() {
 
 
 
-                  {filteredGames.length === 0 ? (
+                  {filteredGames.length === 0 && filteredUninstalled.length === 0 ? (
 
                     <div className="empty-state">
 
@@ -3158,122 +3497,67 @@ export default function App() {
 
                     </div>
 
-                  ) : (
+                  ) : filteredGames.length > 0 && (
 
                     <div className="games-grid">
 
-                      {filteredGames.map((game) => {
-
-                        const hasBanner = game.banner && bannerImages[game.banner];
-
-                        const isSelected = selectedIds.has(game.id);
-
-
-
-                        return (
-
-                          <div
-
-                            key={game.id}
-
-                            className={`game-card ${isSelected ? "selected" : ""}`}
-
-                            onClick={() => handleOpenDrawer(game)}
-
-                          >
-
-                            <div className="game-banner">
-
-                              {hasBanner ? (
-
-                                <img src={bannerImages[game.banner!]} alt={game.name} loading="lazy" />
-
-                              ) : (
-
-                                <span className="no-banner">{game.name.substring(0, 2).toUpperCase()}</span>
-
-                              )}
-
-
-
-                              {/* Multi-Selection Checkbox */}
-
-                              <div
-
-                                className="card-select-checkbox"
-
-                                onClick={(e) => handleToggleSelect(game.id, e)}
-
-                                title="Sélectionner"
-
-                              >
-
-                                {isSelected ? (
-
-                                  <CheckSquare size={18} className="checkbox-icon checked" />
-
-                                ) : (
-
-                                  <Square size={18} className="checkbox-icon" />
-
-                                )}
-
-                              </div>
-
-
-
-                              <div className="play-circle-overlay">
-
-                                <div
-
-                                  className="play-circle-btn"
-
-                                  onClick={(e) => {
-
-                                    e.stopPropagation();
-
-                                    handleLaunchGame(game);
-
-                                  }}
-
-                                  title={`Lancer ${game.name}`}
-
-                                >
-
-                                  <Play fill="white" size={24} />
-
-                                </div>
-
-                              </div>
-
-                            </div>
-
-
-
-                            <div className="game-info">
-
-                              <h3 title={game.name}>{game.name}</h3>
-
-                              <div className="playtime">
-
-                                <Clock size={13} />
-
-                                <span>{formatPlaytime(game.playtime)}</span>
-
-                                
-
-                              </div>
-
-                            </div>
-
-                          </div>
-
-                        );
-
-                      })}
+                      {filteredGames.map((game) => (
+                        <GameCard
+                          key={`${game.id}`}
+                          name={game.name}
+                          cover={coverFor(game.steam_appid)}
+                          banner={game.banner ? bannerImages[game.banner] : undefined}
+                          meta={
+                            <>
+                              <Clock size={12} />
+                              <span>{formatPlaytime(game.playtime)}</span>
+                            </>
+                          }
+                          onOpen={() => handleOpenDrawer(game)}
+                          onPrimary={() => handleLaunchGame(game)}
+                          primaryLabel={`${t.actions.play} ${game.name}`}
+                          selected={selectedIds.has(game.id)}
+                          selecting={selectedIds.size > 0}
+                          onToggleSelect={(e) => handleToggleSelect(game.id, e)}
+                        />
+                      ))}
 
                     </div>
 
+                  )}
+
+                  {/* STEAM LIBRARY: NOT INSTALLED */}
+                  {filteredUninstalled.length > 0 && (
+                    <div className="uninstalled-section">
+                      {filterMode === "all" && (
+                        <h2 className="section-title">
+                          <Download size={18} />
+                          <span>{t.library.filterUninstalled}</span>
+                          <span className="section-count">{filteredUninstalled.length}</span>
+                        </h2>
+                      )}
+                      <div className="games-grid">
+                        {filteredUninstalled.map((app) => (
+                          <GameCard
+                            key={`steam-${app.appid}`}
+                            variant="uninstalled"
+                            name={app.name}
+                            cover={app.capsule ? bannerSrc(app.capsule) : undefined}
+                            banner={app.banner ? bannerSrc(app.banner) : undefined}
+                            badge={app.kind === "demo" ? "Démo" : undefined}
+                            meta={
+                              <>
+                                <Download size={12} />
+                                <span>{t.library.filterUninstalled}</span>
+                              </>
+                            }
+                            onOpen={() => handleInstallSteam(app)}
+                            onPrimary={() => handleInstallSteam(app)}
+                            primaryLabel={t.actions.install}
+                          />
+                        ))}
+                      </div>
+                    </div>
                   )}
 
                 </div>
@@ -3286,7 +3570,7 @@ export default function App() {
 
               {activeTab === "generate" && (
 
-                <div className="page active">
+                <div className="page active generate-page">
 
                   <h1 className="page-heading">{t.generator.title}</h1>
 
@@ -3372,7 +3656,7 @@ export default function App() {
 
                                 </div>
 
-                                <span style={{ fontSize: "11px", color: "#58a6ff", background: "rgba(56, 139, 253, 0.15)", padding: "3px 8px", borderRadius: "4px", flexShrink: 0 }}>
+                                <span style={{ fontSize: "11px", color: "var(--accent)", background: "rgba(56, 139, 253, 0.15)", padding: "3px 8px", borderRadius: "4px", flexShrink: 0 }}>
 
                                   AppID {sr.appid} • Générer
 
@@ -3464,13 +3748,35 @@ export default function App() {
 
               )}
 
-              {/* TAB 4: PARAMÈTRES */}
+              {/* TAB 4: GUIDE & TUTORIELS */}
+
+              {activeTab === "guide" && (
+
+                <GuidePage
+
+                  language={lang}
+
+                  onNavigate={(tab) => {
+
+                    setInspectGame(null);
+
+                    setActiveTab(tab);
+
+                  }}
+
+                />
+
+              )}
+
+              {/* TAB 5: PARAMÈTRES */}
 
               {activeTab === "settings" && (
 
-                <div className="page active">
-
-                  <h1 className="page-heading">{t.settings.title}</h1>
+                <div className="page active settings-page">
+                  <header className="settings-header">
+                    <h1 className="page-heading">{t.settings.title}</h1>
+                    <p className="settings-subtitle">Langue, mises à jour, Steam et intégrations du launcher.</p>
+                  </header>
 
 
 
@@ -3480,7 +3786,10 @@ export default function App() {
 
                     <div className="setting-card">
 
-                      <h3>{t.settings.languageTitle}</h3>
+                      <div className="setting-head">
+                        <span className="setting-icon"><Languages size={17} /></span>
+                        <h3>{t.settings.languageTitle}</h3>
+                      </div>
 
                       <p className="setting-desc">{t.settings.languageDesc}</p>
 
@@ -3490,43 +3799,21 @@ export default function App() {
 
                           className="form-input"
 
-                          style={{
-
-                            width: "100%",
-
-                            padding: "8px 12px",
-
-                            background: "rgba(0,0,0,0.3)",
-
-                            border: "1px solid var(--border)",
-
-                            borderRadius: "6px",
-
-                            color: "white",
-
-                            fontSize: "13px",
-
-                            cursor: "pointer",
-
-                            outline: "none"
-
-                          }}
-
                           value={settings.language}
 
                           onChange={(e) => handleSaveSettings({ ...settings, language: e.target.value })}
 
                         >
 
-                          <option value="fr" style={{ background: "#1c2128", color: "white" }}>Français</option>
+                          <option value="fr" style={{ background: "#14171d", color: "white" }}>Français</option>
 
-                          <option value="en" style={{ background: "#1c2128", color: "white" }}>English</option>
+                          <option value="en" style={{ background: "#14171d", color: "white" }}>English</option>
 
-                          <option value="es" style={{ background: "#1c2128", color: "white" }}>Español</option>
+                          <option value="es" style={{ background: "#14171d", color: "white" }}>Español</option>
 
-                          <option value="de" style={{ background: "#1c2128", color: "white" }}>Deutsch</option>
+                          <option value="de" style={{ background: "#14171d", color: "white" }}>Deutsch</option>
 
-                          <option value="ru" style={{ background: "#1c2128", color: "white" }}>Русский</option>
+                          <option value="ru" style={{ background: "#14171d", color: "white" }}>Русский</option>
 
                         </select>
 
@@ -3538,7 +3825,10 @@ export default function App() {
 
                     <div className="setting-card">
 
-                      <h3>{t.settings.updatesTitle}</h3>
+                      <div className="setting-head">
+                        <span className="setting-icon"><Download size={17} /></span>
+                        <h3>{t.settings.updatesTitle}</h3>
+                      </div>
 
                       <p className="setting-desc">{t.settings.updatesDesc}</p>
 
@@ -3582,7 +3872,7 @@ export default function App() {
 
                             <div>
 
-                              <strong style={{ color: "#60a5fa", fontSize: "14px" }}>
+                              <strong style={{ color: "var(--accent)", fontSize: "14px" }}>
 
                                 {t.settings.updateAvailable} (v{updateInfo.latest_version})
 
@@ -3616,7 +3906,7 @@ export default function App() {
 
                               className="btn-toolbar"
 
-                              style={{ background: "#2563eb", color: "white", padding: "9px 18px", fontWeight: "bold" }}
+                              style={{ background: "var(--accent-strong)", color: "white", padding: "9px 18px", fontWeight: "bold" }}
 
                               onClick={handleInstallUpdate}
 
@@ -3650,9 +3940,12 @@ export default function App() {
 
                     {/* SERVEUR DE MANIFESTS */}
 
-                    <div className="setting-card">
+                    <div className="setting-card wide">
 
-                      <h3>{t.settings.manifestServerTitle}</h3>
+                      <div className="setting-head">
+                        <span className="setting-icon"><Server size={17} /></span>
+                        <h3>{t.settings.manifestServerTitle}</h3>
+                      </div>
 
                       <p className="setting-desc">
 
@@ -3690,7 +3983,7 @@ export default function App() {
                     </div>
                     {/* HOOK OPENSTEAMTOOL UNIFIÉ */}
 
-                    <div className="setting-card">
+                    <div className="setting-card wide">
 
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "12px" }}>
 
@@ -3750,7 +4043,7 @@ export default function App() {
 
                             className="btn-toolbar"
 
-                            style={{ background: "#2563eb", color: "white", padding: "8px 14px" }}
+                            style={{ background: "var(--accent-strong)", color: "white", padding: "8px 14px" }}
 
                             onClick={handleInstallOst}
 
@@ -3798,7 +4091,10 @@ export default function App() {
 
                     <div className="setting-card">
 
-                      <h3>Discord Rich Presence</h3>
+                      <div className="setting-head">
+                        <span className="setting-icon"><MessageCircle size={17} /></span>
+                        <h3>Discord Rich Presence</h3>
+                      </div>
 
                       <p className="setting-desc">
 
@@ -3824,11 +4120,180 @@ export default function App() {
 
                     </div>
 
+                    {/* CONTRIBUTION BASE DE DONNÉES PARTAGÉE */}
+
+                    <div className="setting-card">
+
+                      <div
+                        className="setting-head"
+                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                          <span className="setting-icon"><Database size={17} /></span>
+                          <h3 style={{ margin: 0 }}>Contribuer à la base de données</h3>
+                        </div>
+
+                        <label
+                          style={{
+                            position: "relative",
+                            display: "inline-block",
+                            width: "44px",
+                            height: "24px",
+                            flexShrink: 0,
+                            cursor: "pointer"
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={settings.db_contribute_enabled}
+                            onChange={(e) =>
+                              handleSaveSettings({ ...settings, db_contribute_enabled: e.target.checked })
+                            }
+                            style={{ opacity: 0, width: 0, height: 0 }}
+                          />
+                          <span
+                            style={{
+                              position: "absolute",
+                              inset: 0,
+                              background: settings.db_contribute_enabled ? "#3fa864" : "#3a3a3a",
+                              borderRadius: "999px",
+                              transition: "background 180ms ease",
+                              boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.08)"
+                            }}
+                          />
+                          <span
+                            style={{
+                              position: "absolute",
+                              top: "3px",
+                              left: settings.db_contribute_enabled ? "23px" : "3px",
+                              width: "18px",
+                              height: "18px",
+                              background: "#fff",
+                              borderRadius: "50%",
+                              transition: "left 180ms ease",
+                              boxShadow: "0 1px 3px rgba(0,0,0,0.35)"
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      <p className="setting-desc">
+
+                        À chaque lancement, Clemtout Launcher envoie anonymement les clés de dépôt des jeux que
+                        vous possédez pour enrichir la base commune. Aucune donnée personnelle, uniquement les
+                        paires (appid, depot_id, clé).
+
+                      </p>
+
+                    </div>
+
+                    {/* SANTÉ DES SOURCES MANIFEST */}
+
+                    <div className="setting-card">
+
+                      <div className="setting-head">
+                        <span className="setting-icon"><Server size={17} /></span>
+                        <h3>Santé des sources de manifest</h3>
+                      </div>
+
+                      <p className="setting-desc">
+                        Le launcher surveille les 5 fournisseurs OpenSteamTool toutes les 5 min et bascule automatiquement sur le plus rapide si celui configuré tombe. Lance un test ponctuel pour voir leur état en direct.
+                      </p>
+
+                      <div style={{ display: "flex", gap: "8px", marginTop: "12px", flexWrap: "wrap" }}>
+                        <button
+                          className="btn-toolbar"
+                          disabled={manifestHealthLoading}
+                          onClick={async () => {
+                            setManifestHealthLoading(true);
+                            try {
+                              const r = await invoke<HealthReport>("probe_manifest_sources");
+                              setManifestHealth(r);
+                            } catch (e) {
+                              console.error(e);
+                            } finally {
+                              setManifestHealthLoading(false);
+                            }
+                          }}
+                        >
+                          {manifestHealthLoading ? <RefreshCw size={14} className="spin" /> : <Activity size={14} />}
+                          <span>{manifestHealthLoading ? "Test…" : "Tester les 5 sources"}</span>
+                        </button>
+
+                        <button
+                          className="btn-toolbar"
+                          disabled={manifestHealthLoading}
+                          onClick={async () => {
+                            setManifestHealthLoading(true);
+                            try {
+                              await invoke("auto_switch_manifest_source");
+                              const r = await invoke<HealthReport>("probe_manifest_sources");
+                              setManifestHealth(r);
+                            } catch (e) {
+                              console.error(e);
+                            } finally {
+                              setManifestHealthLoading(false);
+                            }
+                          }}
+                        >
+                          <Zap size={14} />
+                          <span>Basculer sur le meilleur maintenant</span>
+                        </button>
+                      </div>
+
+                      {manifestHealth && (
+                        <div style={{ marginTop: "14px", display: "flex", flexDirection: "column", gap: "6px" }}>
+                          {manifestHealth.sources.map((s) => {
+                            const isCurrent = s.key === manifestHealth.current_server;
+                            const isRecommended = s.key === manifestHealth.recommended;
+                            return (
+                              <div
+                                key={s.key}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "10px",
+                                  padding: "8px 12px",
+                                  background: isCurrent ? "rgba(63,168,100,0.08)" : "rgba(255,255,255,0.03)",
+                                  border: `1px solid ${isCurrent ? "rgba(63,168,100,0.3)" : "rgba(255,255,255,0.06)"}`,
+                                  borderRadius: "8px",
+                                  fontSize: "13px",
+                                }}
+                              >
+                                {s.reachable ? (
+                                  <CheckCircle2 size={14} style={{ color: "#6fd58f", flexShrink: 0 }} />
+                                ) : (
+                                  <XCircle size={14} style={{ color: "#ff8a8a", flexShrink: 0 }} />
+                                )}
+                                <strong style={{ flex: 1 }}>{s.label}</strong>
+                                {isCurrent && (
+                                  <span style={{ fontSize: "11px", padding: "2px 8px", background: "rgba(63,168,100,0.2)", color: "#6fd58f", borderRadius: "999px" }}>
+                                    actif
+                                  </span>
+                                )}
+                                {isRecommended && !isCurrent && (
+                                  <span style={{ fontSize: "11px", padding: "2px 8px", background: "rgba(100,150,255,0.2)", color: "#8ab4ff", borderRadius: "999px" }}>
+                                    recommandé
+                                  </span>
+                                )}
+                                <span style={{ fontSize: "12px", opacity: 0.7, minWidth: "60px", textAlign: "right" }}>
+                                  {s.reachable && s.latency_ms !== null ? `${s.latency_ms}ms` : "down"}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
                     {/* RÉPERTOIRE STEAM */}
 
                     <div className="setting-card">
 
-                      <h3>{t.settings.steamPathTitle}</h3>
+                      <div className="setting-head">
+                        <span className="setting-icon"><FolderOpen size={17} /></span>
+                        <h3>{t.settings.steamPathTitle}</h3>
+                      </div>
 
                       <p className="setting-desc">
 
@@ -3882,6 +4347,240 @@ export default function App() {
 
                 </div>
 
+              )}
+
+              {/* TAB 6: DIAGNOSTIC */}
+
+              {activeTab === "diagnostic" && (
+                <div className="page active settings-page">
+                  <header className="settings-header">
+                    <h1 className="page-heading">Diagnostic</h1>
+                    <p className="settings-subtitle">
+                      Teste automatiquement chaque jeu de ta bibliothèque pour identifier ceux qui crashent au lancement.
+                    </p>
+                  </header>
+
+                  <div className="settings-wrapper">
+                    <div className="setting-card">
+                      <div className="setting-head">
+                        <span className="setting-icon"><Activity size={17} /></span>
+                        <h3>Test universel des jeux</h3>
+                      </div>
+                      <p className="setting-desc">
+                        Lance chaque jeu via le pipeline du launcher, attend {diagnosticTimeout}s, puis grep Player.log et détecte UnityCrashHandler, Fatal GC, VersionMismatch, timeout SteamAPI, codes de sortie connus.
+                      </p>
+
+                      <div style={{ display: "flex", gap: "12px", alignItems: "center", marginTop: "12px", flexWrap: "wrap" }}>
+                        <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                          Fenêtre d'observation :
+                          <input
+                            type="number"
+                            min={5}
+                            max={120}
+                            value={diagnosticTimeout}
+                            onChange={(e) => setDiagnosticTimeout(Math.max(5, Math.min(120, parseInt(e.target.value) || 20)))}
+                            disabled={diagnosticRunning}
+                            style={{ width: "70px", padding: "4px 8px", background: "#1a1a1a", border: "1px solid #333", borderRadius: "6px", color: "#eee" }}
+                          />
+                          s
+                        </label>
+
+                        <button
+                          className="btn-toolbar"
+                          disabled={diagnosticRunning || games.length === 0}
+                          onClick={async () => {
+                            setDiagnosticRunning(true);
+                            setDiagnosticResults([]);
+                            setDiagnosticCurrentGame(null);
+                            try {
+                              // Test each game sequentially so we can show live progress.
+                              const results: TestReport[] = [];
+                              for (const g of games) {
+                                setDiagnosticCurrentGame(g.name);
+                                try {
+                                  const r = await invoke<TestReport>("test_game_launch", {
+                                    gameId: g.id,
+                                    timeoutSecs: diagnosticTimeout
+                                  });
+                                  results.push(r);
+                                  setDiagnosticResults([...results]);
+                                } catch (e: any) {
+                                  results.push({
+                                    game_id: g.id,
+                                    game_name: g.name,
+                                    verdict: "launchfailed",
+                                    elapsed_secs: 0,
+                                    exit_code: null,
+                                    exit_code_hex: null,
+                                    crash_category: null,
+                                    diagnostic: String(e),
+                                    matched_signatures: [],
+                                    unity_crash_handler_seen: false,
+                                    log_tail: null,
+                                    log_source: null,
+                                  });
+                                  setDiagnosticResults([...results]);
+                                }
+                                // breathe between games
+                                await new Promise((r) => setTimeout(r, 1500));
+                              }
+                            } finally {
+                              setDiagnosticRunning(false);
+                              setDiagnosticCurrentGame(null);
+                            }
+                          }}
+                        >
+                          {diagnosticRunning ? <RefreshCw size={14} className="spin" /> : <Play size={14} />}
+                          <span>{diagnosticRunning ? "Test en cours…" : `Tester les ${games.length} jeux`}</span>
+                        </button>
+
+                        {diagnosticResults.length > 0 && !diagnosticRunning && (
+                          <button
+                            className="btn-toolbar"
+                            onClick={() => setDiagnosticResults([])}
+                          >
+                            <X size={14} />
+                            <span>Effacer</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {diagnosticRunning && diagnosticCurrentGame && (
+                        <div style={{ marginTop: "12px", padding: "10px 12px", background: "rgba(255,255,255,0.03)", borderRadius: "8px", fontSize: "13px" }}>
+                          <strong>En cours :</strong> {diagnosticCurrentGame}
+                          <span style={{ marginLeft: "12px", opacity: 0.6 }}>
+                            ({diagnosticResults.length} / {games.length} testés)
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {diagnosticResults.length > 0 && (
+                      <div className="setting-card">
+                        <div className="setting-head">
+                          <span className="setting-icon"><CheckCircle2 size={17} /></span>
+                          <h3>Résultats ({diagnosticResults.length})</h3>
+                        </div>
+
+                        {(() => {
+                          const summary = diagnosticResults.reduce((acc, r) => {
+                            acc[r.verdict] = (acc[r.verdict] || 0) + 1;
+                            return acc;
+                          }, {} as Record<string, number>);
+                          return (
+                            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "12px" }}>
+                              {summary.running > 0 && (
+                                <span style={{ padding: "4px 10px", background: "rgba(63,168,100,0.15)", color: "#6fd58f", borderRadius: "999px", fontSize: "12px" }}>
+                                  OK : {summary.running}
+                                </span>
+                              )}
+                              {summary.handedoff > 0 && (
+                                <span style={{ padding: "4px 10px", background: "rgba(100,150,255,0.15)", color: "#8ab4ff", borderRadius: "999px", fontSize: "12px" }}>
+                                  Handed off : {summary.handedoff}
+                                </span>
+                              )}
+                              {summary.crashed > 0 && (
+                                <span style={{ padding: "4px 10px", background: "rgba(255,80,80,0.15)", color: "#ff8a8a", borderRadius: "999px", fontSize: "12px" }}>
+                                  Crash : {summary.crashed}
+                                </span>
+                              )}
+                              {summary.earlyexit > 0 && (
+                                <span style={{ padding: "4px 10px", background: "rgba(255,180,80,0.15)", color: "#ffc98a", borderRadius: "999px", fontSize: "12px" }}>
+                                  Exit précoce : {summary.earlyexit}
+                                </span>
+                              )}
+                              {summary.diagnosedfail > 0 && (
+                                <span style={{ padding: "4px 10px", background: "rgba(255,120,80,0.15)", color: "#ffa98a", borderRadius: "999px", fontSize: "12px" }}>
+                                  Signature détectée : {summary.diagnosedfail}
+                                </span>
+                              )}
+                              {summary.launchfailed > 0 && (
+                                <span style={{ padding: "4px 10px", background: "rgba(200,200,200,0.15)", color: "#bbb", borderRadius: "999px", fontSize: "12px" }}>
+                                  Lancement impossible : {summary.launchfailed}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                          {diagnosticResults.map((r) => {
+                            const isOk = r.verdict === "running";
+                            const isHandedOff = r.verdict === "handedoff";
+                            const Icon = isOk ? CheckCircle2 : isHandedOff ? AlertCircle : XCircle;
+                            const color = isOk ? "#6fd58f" : isHandedOff ? "#8ab4ff" : "#ff8a8a";
+                            return (
+                              <details
+                                key={r.game_id}
+                                style={{
+                                  background: "rgba(255,255,255,0.03)",
+                                  border: "1px solid rgba(255,255,255,0.06)",
+                                  borderRadius: "8px",
+                                  padding: "10px 12px",
+                                }}
+                              >
+                                <summary style={{ display: "flex", alignItems: "center", gap: "10px", cursor: "pointer", listStyle: "none" }}>
+                                  <Icon size={16} style={{ color, flexShrink: 0 }} />
+                                  <strong style={{ flex: 1 }}>{r.game_name}</strong>
+                                  <span style={{ fontSize: "12px", opacity: 0.7 }}>{r.elapsed_secs.toFixed(1)}s</span>
+                                  <span style={{ fontSize: "11px", padding: "2px 8px", borderRadius: "999px", background: `${color}22`, color }}>
+                                    {r.verdict}
+                                  </span>
+                                </summary>
+                                <div style={{ marginTop: "10px", paddingTop: "10px", borderTop: "1px solid rgba(255,255,255,0.06)", fontSize: "12px", lineHeight: 1.6 }}>
+                                  {r.exit_code !== null && (
+                                    <div>Exit : {r.exit_code} ({r.exit_code_hex || "—"})</div>
+                                  )}
+                                  {r.crash_category && <div>Catégorie : {r.crash_category}</div>}
+                                  {r.diagnostic && <div>Diagnostic : {r.diagnostic}</div>}
+                                  {r.unity_crash_handler_seen && (
+                                    <div style={{ color: "#ffa98a" }}>UnityCrashHandler64.exe vu en vie</div>
+                                  )}
+                                  {r.matched_signatures.length > 0 && (
+                                    <div>
+                                      Signatures :{" "}
+                                      {r.matched_signatures.map((s) => (
+                                        <code
+                                          key={s}
+                                          style={{ background: "rgba(255,120,80,0.12)", color: "#ffa98a", padding: "1px 6px", borderRadius: "4px", marginRight: "4px" }}
+                                        >
+                                          {s}
+                                        </code>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {r.log_tail && (
+                                    <details style={{ marginTop: "8px" }}>
+                                      <summary style={{ cursor: "pointer", fontSize: "11px", opacity: 0.7 }}>
+                                        Log tail {r.log_source && `(${r.log_source})`}
+                                      </summary>
+                                      <pre
+                                        style={{
+                                          marginTop: "6px",
+                                          padding: "8px",
+                                          background: "#0f0f0f",
+                                          border: "1px solid #222",
+                                          borderRadius: "6px",
+                                          fontSize: "11px",
+                                          maxHeight: "300px",
+                                          overflow: "auto",
+                                          whiteSpace: "pre-wrap",
+                                          wordBreak: "break-word",
+                                        }}
+                                      >
+                                        {r.log_tail}
+                                      </pre>
+                                    </details>
+                                  )}
+                                </div>
+                              </details>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
 
             </>

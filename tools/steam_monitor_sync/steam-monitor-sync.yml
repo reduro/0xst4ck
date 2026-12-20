@@ -1,0 +1,61 @@
+name: Steam Monitor Protobuf & Pattern Sync
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Sync Protobuf Definitions
+        run: |
+          git config user.name "Clemtout-Bot"
+          git config user.email "bot@clemtout.local"
+
+          # Switch or create protobuf branch
+          git checkout -B protobuf origin/protobuf || git checkout -B protobuf
+
+          python -c '
+          import os, shutil, subprocess
+          from pathlib import Path
+
+          clone_dir = Path("upstream_proto")
+          if clone_dir.exists(): shutil.rmtree(clone_dir)
+          subprocess.run(["git", "clone", "--depth", "1", "https://github.com/SteamTracking/Protobufs.git", str(clone_dir)], check=True)
+
+          for src_name, dst_name in [("steam", "steamclient"), ("webui", "steamui")]:
+              src = clone_dir / src_name
+              dst = Path(dst_name)
+              dst.mkdir(parents=True, exist_ok=True)
+              if src.exists():
+                  for f in src.glob("**/*.proto"):
+                      rel = f.relative_to(src)
+                      target = dst / rel
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, target)
+
+          shutil.rmtree(clone_dir, ignore_errors=True)
+          '
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git add steamclient/ steamui/
+            git commit -m "Auto-sync Steam protobuf definitions $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git push origin protobuf
+          else
+            echo "Protobuf definitions already up to date."
+          fi

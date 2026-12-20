@@ -1,4 +1,8 @@
 pub mod dll_manager;
+pub mod embedded;
+pub mod injection;
+pub mod mode_detect;
+pub mod photon_orchestrator;
 pub mod steam_signature_resolver;
 pub mod loader;
 pub mod overlay_inject;
@@ -8,15 +12,26 @@ pub mod scanner;
 pub mod storage;
 pub mod steam;
 pub mod steam_importer;
+pub mod steam_library;
 pub mod workshop;
 pub mod updater;
 pub mod crash_handler;
 pub mod discord_rpc;
 pub mod achievements;
+pub mod guide;
+pub mod vdf_harvest;
+pub mod manifest_health;
+pub mod test_harness;
 
 use models::{CrashReport, Game, NetworkRuntime, Settings, SteamSearchResult};
 use std::fs;
 use uuid::Uuid;
+
+#[tauri::command]
+fn get_error_guide(lang: Option<String>) -> Result<guide::LauncherErrorGuide, String> {
+    let language = lang.unwrap_or_else(|| "fr".to_string());
+    Ok(guide::get_error_guide_data(&language))
+}
 
 #[tauri::command]
 fn get_games() -> Result<Vec<Game>, String> {
@@ -107,6 +122,22 @@ fn scan_game_runtime(path: String) -> Result<NetworkRuntime, String> {
 }
 
 #[tauri::command]
+fn db_harvest_preview() -> vdf_harvest::HarvestPreview {
+    vdf_harvest::harvest_preview(None)
+}
+
+#[tauri::command]
+async fn db_contribute_now() -> Result<vdf_harvest::ContributeReport, String> {
+    let (entries, _orphans) = vdf_harvest::build_contributions(None);
+    vdf_harvest::send_contributions(
+        models::DB_BACKEND_URL,
+        &entries,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn search_steam(query: String) -> Result<Vec<SteamSearchResult>, String> {
     steam::search_steam_store(&query).await
 }
@@ -144,6 +175,90 @@ fn open_game_folder(path: String) -> Result<(), String> {
 #[tauri::command]
 async fn import_steam_games() -> Result<usize, String> {
     steam_importer::import_steam_library_games().await
+}
+
+// Async so the scan never blocks the UI thread.
+#[tauri::command]
+async fn prune_uninstalled_steam_games() -> Result<usize, String> {
+    steam_importer::prune_uninstalled_steam_games()
+}
+
+#[tauri::command]
+async fn get_uninstalled_steam_games() -> Result<Vec<steam_library::SteamLibraryApp>, String> {
+    Ok(steam_library::get_uninstalled_library_games())
+}
+
+#[tauri::command]
+async fn backfill_steam_banners() -> Result<usize, String> {
+    steam_library::backfill_missing_banners()
+}
+
+#[tauri::command]
+async fn get_game_artwork(appid: String) -> Result<steam_library::GameArtwork, String> {
+    Ok(steam_library::get_game_artwork(&appid))
+}
+
+#[tauri::command]
+async fn list_capsules() -> Result<Vec<String>, String> {
+    Ok(steam_library::list_capsules())
+}
+
+#[tauri::command]
+fn get_banners_dir_path() -> String {
+    storage::get_banners_dir().to_string_lossy().to_string()
+}
+
+/// Opens a `steam://<action>/<appid>` URI (Steam shows its own dialog).
+fn open_steam_action(action: &str, appid: &str) -> Result<(), String> {
+    // Digits only: the value is passed to `cmd /C start`, so never allow anything else.
+    if appid.is_empty() || !appid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("AppID Steam invalide".to_string());
+    }
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", "start", "", &format!("steam://{}/{}", action, appid)]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Steam's install dialog, where the user picks the drive / library folder.
+#[tauri::command]
+fn install_steam_game(appid: String) -> Result<(), String> {
+    open_steam_action("install", &appid)
+}
+
+/// Steam's own uninstall confirmation dialog.
+#[tauri::command]
+fn uninstall_steam_game(appid: String) -> Result<(), String> {
+    open_steam_action("uninstall", &appid)
+}
+
+/// Called by the frontend once the library is loaded: swap splash for main window.
+#[tauri::command]
+fn close_splashscreen(app: tauri::AppHandle) {
+    show_main_window(&app);
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    // Show the launcher first, then close the splash: no empty gap in between.
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    if app.get_webview_window("splashscreen").is_some() {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            if let Some(splash) = handle.get_webview_window("splashscreen") {
+                let _ = splash.close();
+            }
+        });
+    }
 }
 
 #[tauri::command]
@@ -250,12 +365,12 @@ fn clear_last_crash() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn verify_and_sync_dlls() -> Result<dll_manager::DllSyncResult, String> {
+async fn verify_and_sync_dlls() -> Result<dll_manager::DllSyncResult, String> {
     Ok(dll_manager::verify_and_sync_all_dlls())
 }
 
 #[tauri::command]
-fn get_opensteamtool_hook_status() -> Result<dll_manager::OpenSteamToolStatus, String> {
+async fn get_opensteamtool_hook_status() -> Result<dll_manager::OpenSteamToolStatus, String> {
     Ok(dll_manager::get_opensteamtool_hook_status())
 }
 
@@ -296,6 +411,15 @@ async fn check_launcher_update(repo: Option<String>) -> Result<updater::UpdateIn
 #[tauri::command]
 async fn download_launcher_update(download_url: String) -> Result<String, String> {
     updater::download_and_run_installer(download_url).await
+}
+
+#[tauri::command]
+async fn apply_launcher_update(
+    app: tauri::AppHandle,
+    exe_url: Option<String>,
+    setup_url: Option<String>,
+) -> Result<String, String> {
+    updater::apply_update(app, exe_url, setup_url).await
 }
 
 #[tauri::command]
@@ -354,6 +478,26 @@ async fn unlock_all_achievements_on_steam(game_id: String) -> Result<achievement
 }
 
 #[tauri::command]
+async fn probe_manifest_sources() -> Result<manifest_health::HealthReport, String> {
+    Ok(manifest_health::build_report().await)
+}
+
+#[tauri::command]
+async fn auto_switch_manifest_source() -> Result<manifest_health::AutoSwitchOutcome, String> {
+    manifest_health::auto_switch_if_down().await
+}
+
+#[tauri::command]
+async fn test_game_launch(game_id: String, timeout_secs: Option<u64>) -> Result<test_harness::TestReport, String> {
+    test_harness::test_one(&game_id, timeout_secs.unwrap_or(20)).await
+}
+
+#[tauri::command]
+async fn test_all_games(timeout_secs: Option<u64>) -> Result<Vec<test_harness::TestReport>, String> {
+    test_harness::test_all(timeout_secs.unwrap_or(20)).await
+}
+
+#[tauri::command]
 async fn reset_all_achievements(game_id: String) -> Result<achievements::GameAchievementsSummary, String> {
     let games = storage::load_games();
     let game = games.iter().find(|g| g.id == game_id).ok_or("Jeu introuvable")?;
@@ -372,17 +516,84 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            updater::cleanup_old_exe();
             let settings = storage::load_settings();
             discord_rpc::set_language(&settings.language);
-            discord_rpc::init_discord_rpc(settings.discord_client_id);
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
+            discord_rpc::init_discord_rpc(settings.discord_client_id.clone());
+
+            if settings.db_contribute_enabled {
+                vdf_harvest::spawn_background_contribution(
+                    models::DB_BACKEND_URL.to_string(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                );
             }
+
+            // Make sure Steam is up every time the launcher opens. We run it in
+            // a thread so a missing steam.exe never blocks the splashscreen.
+            std::thread::spawn(|| {
+                dll_manager::ensure_steam_running();
+            });
+
+            // Localhost refusal guard: if any webview ever lands on
+            // http://localhost:* (stale WebView2 nav state, accidental
+            // dev-mode build, whatever), force it back to the bundled asset.
+            let guard_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let js = r#"
+                    (function(){
+                        var fix = function(){
+                            try {
+                                var h = location.href || '';
+                                if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(h)) {
+                                    var target = h.indexOf('splashscreen') >= 0
+                                        ? 'tauri://localhost/splashscreen.html'
+                                        : 'tauri://localhost/index.html';
+                                    location.replace(target);
+                                }
+                            } catch(e) {}
+                        };
+                        fix();
+                        setInterval(fix, 1500);
+                    })();
+                "#;
+                for _ in 0..40 {
+                    for w in guard_handle.webview_windows().values() {
+                        let _ = w.eval(js);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+
+            // Safety net: never stay stuck on the splash if the frontend fails to signal.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(25));
+                if handle.get_webview_window("splashscreen").is_some() {
+                    show_main_window(&handle);
+                }
+            });
+
+            // Monitor the 5 manifest sources every 5 minutes; auto-switch when
+            // the current one goes down so the user never hits "no connection"
+            // just because 20770407.xyz is having a bad day.
+            //
+            // Spawned on Tauri's async runtime (NOT tokio::spawn) because
+            // setup() runs before the main tokio runtime is entered.
+            tauri::async_runtime::spawn(manifest_health::background_monitor_loop(300));
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_games,
+            prune_uninstalled_steam_games,
+            uninstall_steam_game,
+            install_steam_game,
+            get_uninstalled_steam_games,
+            backfill_steam_banners,
+            get_banners_dir_path,
+            get_game_artwork,
+            list_capsules,
+            close_splashscreen,
             add_game,
             update_game,
             delete_game,
@@ -411,6 +622,7 @@ pub fn run() {
             set_game_manifest,
             check_launcher_update,
             download_launcher_update,
+            apply_launcher_update,
             exit_launcher,
             get_last_crash,
             clear_last_crash,
@@ -419,7 +631,14 @@ pub fn run() {
             unlock_achievement_on_steam,
             clear_achievement_on_steam,
             unlock_all_achievements_on_steam,
-            reset_all_achievements
+            reset_all_achievements,
+            get_error_guide,
+            db_harvest_preview,
+            db_contribute_now,
+            probe_manifest_sources,
+            auto_switch_manifest_source,
+            test_game_launch,
+            test_all_games
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

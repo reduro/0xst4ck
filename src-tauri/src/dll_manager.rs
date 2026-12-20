@@ -1,17 +1,27 @@
 use sha2::{Digest, Sha256};
-use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use serde::{Deserialize, Serialize};
 use crate::steam_importer::detect_steam_install_path;
 
-pub static EMBEDDED_ONLINEFIX_DLL: &[u8] = include_bytes!("../tools/OnlineFix.dll");
 pub static EMBEDDED_OPENSTEAMTOOL_DLL: &[u8] = include_bytes!("../tools/launchertools/OpenSteamTool.dll");
-pub static EMBEDDED_DWMAPI_DLL: &[u8] = include_bytes!("../tools/launchertools/dwmapi.dll");
 pub static EMBEDDED_XINPUT_DLL: &[u8] = include_bytes!("../tools/launchertools/xinput1_4.dll");
 pub static EMBEDDED_TOML: &[u8] = include_bytes!("../tools/launchertools/opensteamtool.toml");
+
+// NOTE: dwmapi.dll was previously installed alongside xinput1_4.dll as a
+// second hook surface. Starting with the Steam Client build dated 2026-12-16,
+// Steam's updated anti-tampering shuts the client down (bootstrap exits with
+// a clean "Shutdown" line in logs/bootstrap_log.txt) as soon as a dwmapi.dll
+// is present in the Steam root folder — the client never even reaches the
+// SteamUI load, so OpenSteamTool is never given a chance to initialise.
+//
+// xinput1_4.dll is not touched by the new check and OST only needs one hook
+// to install all its detours, so we now install xinput1_4.dll only. The
+// file still lives in tools/launchertools for history, but it is no longer
+// embedded, and we actively purge any dwmapi.dll a previous launcher install
+// left behind.
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -72,21 +82,31 @@ pub fn kill_steam() {
     std::thread::sleep(std::time::Duration::from_millis(600));
 }
 
-pub fn ensure_onlinefix_dll() -> PathBuf {
-    let app_data = env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let target_dir = PathBuf::from(app_data).join("clemtoutlauncher").join("tools");
-    let _ = fs::create_dir_all(&target_dir);
-    let target_path = target_dir.join("OnlineFix.dll");
+const DETACHED_PROCESS: u32 = 0x00000008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
-    let expected_hash = compute_sha256(EMBEDDED_ONLINEFIX_DLL);
-    let current_hash = compute_file_sha256(&target_path);
-
-    if current_hash.as_deref() != Some(&expected_hash) {
-        let _ = write_with_retry(&target_path, EMBEDDED_ONLINEFIX_DLL);
+/// Spawn Steam detached from our process so it survives the launcher.
+pub fn start_steam() -> bool {
+    let steam_path = detect_steam_install_path();
+    let steam_exe = steam_path.join("steam.exe");
+    if !steam_exe.exists() {
+        return false;
     }
-
-    target_path
+    Command::new(&steam_exe)
+        .current_dir(&steam_path)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .is_ok()
 }
+
+/// Make sure Steam is running (no-op if it already is).
+pub fn ensure_steam_running() -> bool {
+    if is_steam_running() {
+        return true;
+    }
+    start_steam()
+}
+
 
 pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     let steam_path = detect_steam_install_path();
@@ -99,10 +119,11 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     let ost_curr = compute_file_sha256(&ost_path);
     let ost_mismatch = ost_curr.as_deref() != Some(&ost_expected);
 
+    // Steam anti-tampering (>= 2026-12-16) refuses to boot when dwmapi.dll is
+    // present in the root folder. Purge it on sight — we only use xinput1_4.dll
+    // as the hook surface now.
     let dwm_path = steam_path.join("dwmapi.dll");
-    let dwm_expected = compute_sha256(EMBEDDED_DWMAPI_DLL);
-    let dwm_curr = compute_file_sha256(&dwm_path);
-    let dwm_mismatch = dwm_curr.as_deref() != Some(&dwm_expected);
+    let dwm_stale = dwm_path.exists();
 
     let xin_path = steam_path.join("xinput1_4.dll");
     let xin_expected = compute_sha256(EMBEDDED_XINPUT_DLL);
@@ -112,11 +133,13 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     let toml_path = steam_path.join("opensteamtool.toml");
     let toml_missing = !toml_path.exists();
 
-    let needs_steam_update = ost_mismatch || dwm_mismatch || xin_mismatch || toml_missing;
+    let needs_steam_update = ost_mismatch || dwm_stale || xin_mismatch || toml_missing;
 
-    // If any Steam DLL is missing or mismatched, close Steam if running and update
+    // If any Steam DLL is missing or mismatched, close Steam if running and update.
+    // Track whether Steam was running so we can bring it back up after the swap.
+    let steam_was_running = needs_steam_update && is_steam_running();
     if needs_steam_update {
-        if is_steam_running() {
+        if steam_was_running {
             kill_steam();
         }
 
@@ -153,16 +176,16 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
             });
         }
 
-        // dwmapi.dll
-        if dwm_mismatch {
-            match write_with_retry(&dwm_path, EMBEDDED_DWMAPI_DLL) {
+        // dwmapi.dll: never install, actively purge if present (post-16/12 Steam shuts down on it).
+        if dwm_stale {
+            match fs::remove_file(&dwm_path) {
                 Ok(_) => {
                     items.push(DllStatusItem {
                         name: "dwmapi.dll".to_string(),
                         path: dwm_path.to_string_lossy().to_string(),
-                        expected_hash: dwm_expected.clone(),
-                        current_hash: Some(dwm_expected.clone()),
-                        status: "updated".to_string(),
+                        expected_hash: String::new(),
+                        current_hash: None,
+                        status: "removed".to_string(),
                     });
                 }
                 Err(_) => {
@@ -170,20 +193,12 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
                     items.push(DllStatusItem {
                         name: "dwmapi.dll".to_string(),
                         path: dwm_path.to_string_lossy().to_string(),
-                        expected_hash: dwm_expected,
-                        current_hash: dwm_curr,
+                        expected_hash: String::new(),
+                        current_hash: compute_file_sha256(&dwm_path),
                         status: "locked".to_string(),
                     });
                 }
             }
-        } else {
-            items.push(DllStatusItem {
-                name: "dwmapi.dll".to_string(),
-                path: dwm_path.to_string_lossy().to_string(),
-                expected_hash: dwm_expected,
-                current_hash: dwm_curr,
-                status: "synced".to_string(),
-            });
         }
 
         // xinput1_4.dll
@@ -223,19 +238,12 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
             let _ = write_with_retry(&toml_path, EMBEDDED_TOML);
         }
     } else {
-        // All files exist and match hashes: DO NOT TOUCH STEAM AT ALL!
+        // All files exist and match hashes, no stale dwmapi: DO NOT TOUCH STEAM AT ALL!
         items.push(DllStatusItem {
             name: "OpenSteamTool.dll".to_string(),
             path: ost_path.to_string_lossy().to_string(),
             expected_hash: ost_expected,
             current_hash: ost_curr,
-            status: "synced".to_string(),
-        });
-        items.push(DllStatusItem {
-            name: "dwmapi.dll".to_string(),
-            path: dwm_path.to_string_lossy().to_string(),
-            expected_hash: dwm_expected,
-            current_hash: dwm_curr,
             status: "synced".to_string(),
         });
         items.push(DllStatusItem {
@@ -250,41 +258,9 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     // Dynamic pattern & signature resolution for Steam updates
     crate::steam_signature_resolver::ensure_signatures_resolved(&steam_path);
 
-    // OnlineFix.dll in AppData (isolated from Steam process)
-    let app_data = env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let ofix_path = PathBuf::from(app_data).join("clemtoutlauncher").join("tools").join("OnlineFix.dll");
-    let ofix_expected = compute_sha256(EMBEDDED_ONLINEFIX_DLL);
-    let ofix_curr = compute_file_sha256(&ofix_path);
-    if ofix_curr.as_deref() != Some(&ofix_expected) {
-        match write_with_retry(&ofix_path, EMBEDDED_ONLINEFIX_DLL) {
-            Ok(_) => {
-                items.push(DllStatusItem {
-                    name: "OnlineFix.dll".to_string(),
-                    path: ofix_path.to_string_lossy().to_string(),
-                    expected_hash: ofix_expected.clone(),
-                    current_hash: Some(ofix_expected.clone()),
-                    status: "updated".to_string(),
-                });
-            }
-            Err(_) => {
-                all_ok = false;
-                items.push(DllStatusItem {
-                    name: "OnlineFix.dll".to_string(),
-                    path: ofix_path.to_string_lossy().to_string(),
-                    expected_hash: ofix_expected,
-                    current_hash: ofix_curr,
-                    status: "failed".to_string(),
-                });
-            }
-        }
-    } else {
-        items.push(DllStatusItem {
-            name: "OnlineFix.dll".to_string(),
-            path: ofix_path.to_string_lossy().to_string(),
-            expected_hash: ofix_expected,
-            current_hash: ofix_curr,
-            status: "synced".to_string(),
-        });
+    // If we killed Steam to swap its DLLs, bring it back up now.
+    if steam_was_running && all_ok {
+        let _ = start_steam();
     }
 
     let message = if all_ok {
