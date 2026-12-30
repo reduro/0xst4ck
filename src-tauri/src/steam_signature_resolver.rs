@@ -7,6 +7,23 @@ use crate::pe_scanner::{PeImage, ResolvedFunction, resolve_all, resolve_all_stea
 const PATTERN_669FA08E: &str = include_str!("../tools/launchertools/patterns/pattern_669fa08e.toml");
 const IPC_669FA08E: &str = include_str!("../tools/launchertools/patterns/ipc_669fa08e.toml");
 
+// Embedded pattern cache for the current Steam build (as of Dec 2026). Dropped
+// into opensteamtool/pattern/{steamclient,steamui} and opensteamtool/ipc/steamclient
+// on launch when no cache exists yet for this machine's Steam DLLs. Without this,
+// a fresh install hits the steam-monitor mirror (404 for any sha not yet published),
+// falls back to a local cache that doesn't exist, and OST gives up on all hooks —
+// which is why friends who install the launcher cold see zero lua'd games in
+// their library even though the DLLs deploy correctly.
+//
+// steamclient64.dll sha: 86733271337f4da121be79dbf1112373ffe1dc96484e4f5d8882f4bdafe0a8b1
+// steamui.dll       sha: 8f56c8bc2de00ebc5768a3eedc3220a762f80a492d27a485f58e1379fb3c9145
+const PATTERN_86733271: &str = include_str!("../tools/launchertools/patterns/pattern_86733271.toml");
+const IPC_86733271:     &str = include_str!("../tools/launchertools/patterns/ipc_86733271.toml");
+const STEAMUI_8F56C8BC: &str = include_str!("../tools/launchertools/patterns/steamui_8f56c8bc.toml");
+
+const STEAMCLIENT_SEED_SHA: &str = "86733271337f4da121be79dbf1112373ffe1dc96484e4f5d8882f4bdafe0a8b1";
+const STEAMUI_SEED_SHA:     &str = "8f56c8bc2de00ebc5768a3eedc3220a762f80a492d27a485f58e1379fb3c9145";
+
 // FNV-1a hash matching OST's PatternLoader (Fnv1aHash in FnvHash.h).
 fn fnv1a(s: &str) -> u32 {
     let mut h: u32 = 0x811c9dc5;
@@ -118,9 +135,52 @@ fn sanitize_toml_hooks(content: &str) -> String {
     result
 }
 
+/// Seed OST's pattern cache with the embedded TOMLs for the known-current Steam build.
+/// Writes only when the on-disk cache for that sha is missing, so a machine that already
+/// has a working pattern file (user's own, from steam-monitor, or from a previous run) is
+/// never overwritten. Must run BEFORE ensure_signatures_resolved so the dynamic steamclient
+/// overlay patches RVAs on top of the seed.
+fn seed_pattern_cache(steam_path: &Path) {
+    let drop = |dir: &Path, sha: &str, content: &str| {
+        let _ = fs::create_dir_all(dir);
+        let path = dir.join(format!("{}.toml", sha));
+        if !path.exists() {
+            let _ = fs::write(&path, content);
+        }
+    };
+
+    // steamclient64.dll — drop seed only if the current Steam build matches ours.
+    let steamclient_dll = steam_path.join("steamclient64.dll");
+    if let Ok(bytes) = fs::read(&steamclient_dll) {
+        if compute_sha256(&bytes) == STEAMCLIENT_SEED_SHA {
+            drop(&steam_path.join("opensteamtool").join("pattern").join("steamclient"),
+                 STEAMCLIENT_SEED_SHA, PATTERN_86733271);
+            drop(&steam_path.join("opensteamtool").join("ipc").join("steamclient"),
+                 STEAMCLIENT_SEED_SHA, IPC_86733271);
+        }
+    }
+
+    // steamui.dll — same rule. Without this, OST can't install any steamui hook on a
+    // fresh machine, which is the usual reason newly-installed launchers show no
+    // lua'd games in the library.
+    for candidate in ["steamui.dll", "SteamUI.dll"].iter() {
+        let steamui_dll = steam_path.join(candidate);
+        if let Ok(bytes) = fs::read(&steamui_dll) {
+            if compute_sha256(&bytes) == STEAMUI_SEED_SHA {
+                drop(&steam_path.join("opensteamtool").join("pattern").join("steamui"),
+                     STEAMUI_SEED_SHA, STEAMUI_8F56C8BC);
+            }
+            break;
+        }
+    }
+}
+
 /// Resolve every target DLL (steamclient64.dll + steamui.dll) and write OST's pattern cache
 /// for the current Steam build. Works offline even if steam-monitor has no entry for this hash.
 pub fn ensure_signatures_resolved(steam_path: &Path) {
+    // Seed cache first so a cold install has usable patterns before the dynamic resolver runs.
+    seed_pattern_cache(steam_path);
+
     // ---- steamclient64.dll ----
     let steamclient_dll = steam_path.join("steamclient64.dll");
     if steamclient_dll.exists() {
