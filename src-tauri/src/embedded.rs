@@ -30,6 +30,10 @@ pub static ORIG_STEAM_API64_DLL: &[u8] = include_bytes!("../../tools/photon/stea
 // path handles Photon). Same for the appid hook on Steam games.
 pub static ORIG_APPID_HOOK_DLL:  &[u8] = include_bytes!("../../tools/appid_hook.dll");
 
+// Achievement sync helper — spawned by the injected appid_hook on each
+// SetAchievement call. Embedded so it travels with the installed launcher.
+pub static ORIG_STEAM_ACH_SYNC:  &[u8] = include_bytes!("../../tools/steam_ach_sync.exe");
+
 pub fn runtime_dir() -> PathBuf {
     let base = env::var("LOCALAPPDATA")
         .ok()
@@ -44,6 +48,7 @@ fn build_tag() -> String {
     h.update(ORIG_STEAM_API64_DLL);
     h.update(CLEMTOUT_HOOK32_DLL);
     h.update(ORIG_APPID_HOOK_DLL);
+    h.update(ORIG_STEAM_ACH_SYNC);
     let digest = h.finalize();
     format!("{:x}", digest).chars().take(12).collect()
 }
@@ -81,6 +86,9 @@ pub struct ExtractedNatives {
 pub fn extract_all() -> ExtractedNatives {
     let root = versioned_dir();
     let _ = extract_one("steam_api64.dll", ORIG_STEAM_API64_DLL);
+    // steam_ach_sync needs to sit in the runtime dir so the injected
+    // appid_hook can find it via CLEMTOUT_RUNTIME_ROOT on any PC.
+    let _ = extract_one("steam_ach_sync.exe", ORIG_STEAM_ACH_SYNC);
     ExtractedNatives {
         hook_dll: extract_one("ClemtoutHook.dll", CLEMTOUT_HOOK_DLL),
         root,

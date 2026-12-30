@@ -3,7 +3,7 @@ members = [".", "appid_hook"]
 
 [package]
 name = "clemtout-launcher"
-version = "2.1.3"
+version = "2.1.4"
 description = "Clemtout Launcher Modern Rust & React Edition"
 authors = ["ClemtoutLauncher Team"]
 edition = "2024"
@@ -19,6 +19,10 @@ path = "src/main.rs"
 [[bin]]
 name = "steam_ach_sync"
 path = "src/bin/steam_ach_sync.rs"
+
+[[bin]]
+name = "steam_dumper"
+path = "src/bin/steam_dumper.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

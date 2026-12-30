@@ -54,6 +54,45 @@ static VTABLE: CallbackVTable = CallbackVTable {
     get_size: cb_get_size,
 };
 
+fn load_appid_hook() {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("appid_hook.dll"));
+            candidates.push(parent.join("tools").join("appid_hook.dll"));
+            if let Some(gp) = parent.parent() {
+                candidates.push(gp.join("appid_hook.dll"));
+                candidates.push(gp.join("tools").join("appid_hook.dll"));
+            }
+        }
+    }
+    if let Ok(root) = env::var("CLEMTOUT_RUNTIME_ROOT") {
+        candidates.push(PathBuf::from(&root).join("appid_hook.dll"));
+        candidates.push(PathBuf::from(&root).join("tools").join("appid_hook.dll"));
+    }
+    if let Ok(appdata) = env::var("APPDATA") {
+        candidates.push(PathBuf::from(&appdata)
+            .join("clemtoutlauncher").join("runtime").join("appid_hook.dll"));
+    }
+    candidates.push(PathBuf::from("tools").join("appid_hook.dll"));
+    candidates.push(PathBuf::from("appid_hook.dll"));
+    candidates.push(PathBuf::from("src-tauri/tools/appid_hook.dll"));
+    candidates.push(PathBuf::from("C:\\Serveur\\clemtout-launcher-v2\\tools\\appid_hook.dll"));
+
+    for p in &candidates {
+        if p.exists() {
+            if let Ok(abs) = fs::canonicalize(p) {
+                let path_str = abs.to_string_lossy().replace("\\\\?\\", "");
+                if let Ok(c) = CString::new(path_str.as_bytes()) {
+                    let _ = unsafe { LoadLibraryA(PCSTR(c.as_ptr() as *const u8)) };
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn find_steam_api64() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(parent) = exe.parent() {
@@ -95,6 +134,11 @@ fn main() {
         env::set_var("SteamAppId", appid);
         env::set_var("SteamGameId", appid);
         env::set_var("SteamOverlayGameId", appid);
+        // Tell appid_hook.dll this process IS the ach-sync tool so it skips its
+        // "spawn steam_ach_sync.exe" side effect when SetAchievement gets hooked.
+        // Without this guard, loading appid_hook.dll here would recurse.
+        env::set_var("CLEMTOUT_ACH_SYNC_MODE", "1");
+        env::set_var("CLEMTOUT_REAL_APPID", appid);
     }
 
     // Always write steam_appid.txt next to exe and in cwd before loading steam_api64
@@ -104,6 +148,13 @@ fn main() {
             let _ = fs::write(parent.join("steam_appid.txt"), appid);
         }
     }
+
+    // Load appid_hook.dll FIRST — it installs EAT hooks on steam_api64.dll's
+    // ownership checks (BIsSubscribed, BIsSubscribedApp, GetAppID) so that
+    // standalone SetAchievement calls don't get rejected locally for fake-
+    // owned apps. The hook's own LoadLibrary("steam_api64.dll") inside DllMain
+    // is idempotent — the real LoadLibrary below just returns the same handle.
+    load_appid_hook();
 
     let Some(dll_path) = find_steam_api64() else {
         eprintln!(r#"{{"error": "steam_api64.dll not found"}}"#);

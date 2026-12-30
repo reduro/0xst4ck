@@ -9,6 +9,40 @@ use crate::steam_importer::detect_steam_install_path;
 pub static EMBEDDED_OPENSTEAMTOOL_DLL: &[u8] = include_bytes!("../tools/launchertools/OpenSteamTool.dll");
 pub static EMBEDDED_XINPUT_DLL: &[u8] = include_bytes!("../tools/launchertools/xinput1_4.dll");
 pub static EMBEDDED_TOML: &[u8] = include_bytes!("../tools/launchertools/opensteamtool.toml");
+// CloudRedirect (huanyuejue/CloudRedirect fork, v2.7.0) — third-party DLL that
+// OST loads at init when [cloud].enabled = true in opensteamtool.toml. It drives
+// stats sync + achievements + cloud saves for lua-added ("unlocked") games.
+pub static EMBEDDED_CLOUD_REDIRECT_DLL: &[u8] = include_bytes!("../tools/launchertools/cloud_redirect.dll");
+
+// CloudRedirect's own user config, read from %APPDATA%\CloudRedirect\config.json.
+// provider=local keeps everything on disk (no third-party cloud account needed).
+// sync_achievements/sync_playtime are the real switches that actually make CR
+// capture SetAchievement → StoreUserStats2 flows and serve them back to Steam's
+// Player.GetUserStats#1 reads so the overlay/library reflect the unlock.
+const CLOUDREDIRECT_USER_CONFIG: &str = r#"{
+  "provider": "local",
+  "sync_achievements": true,
+  "sync_playtime": true
+}
+"#;
+
+fn ensure_cloud_redirect_user_config() {
+    let appdata = match std::env::var("APPDATA") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let cfg_dir = Path::new(&appdata).join("CloudRedirect");
+    let cfg_path = cfg_dir.join("config.json");
+    // Only write the baseline config when none exists; never overwrite a user's
+    // own CloudRedirect setup (cloud provider, tokens, custom tweaks).
+    if cfg_path.exists() {
+        return;
+    }
+    if let Err(_) = fs::create_dir_all(&cfg_dir) {
+        return;
+    }
+    let _ = fs::write(&cfg_path, CLOUDREDIRECT_USER_CONFIG);
+}
 
 // NOTE: dwmapi.dll was previously installed alongside xinput1_4.dll as a
 // second hook surface. Starting with the Steam Client build dated 2026-12-16,
@@ -130,10 +164,20 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     let xin_curr = compute_file_sha256(&xin_path);
     let xin_mismatch = xin_curr.as_deref() != Some(&xin_expected);
 
+    let cr_path = steam_path.join("cloud_redirect.dll");
+    let cr_expected = compute_sha256(EMBEDDED_CLOUD_REDIRECT_DLL);
+    let cr_curr = compute_file_sha256(&cr_path);
+    let cr_mismatch = cr_curr.as_deref() != Some(&cr_expected);
+
     let toml_path = steam_path.join("opensteamtool.toml");
     let toml_missing = !toml_path.exists();
+    // Always re-sync the TOML when the embedded copy changes so a stale
+    // enabled=false on disk doesn't keep CloudRedirect disabled after an update.
+    let toml_curr = compute_file_sha256(&toml_path);
+    let toml_expected = compute_sha256(EMBEDDED_TOML);
+    let toml_mismatch = toml_missing || toml_curr.as_deref() != Some(&toml_expected);
 
-    let needs_steam_update = ost_mismatch || dwm_stale || xin_mismatch || toml_missing;
+    let needs_steam_update = ost_mismatch || dwm_stale || xin_mismatch || cr_mismatch || toml_mismatch;
 
     // If any Steam DLL is missing or mismatched, close Steam if running and update.
     // Track whether Steam was running so we can bring it back up after the swap.
@@ -234,7 +278,40 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
             });
         }
 
-        if toml_missing {
+        // cloud_redirect.dll — hosted by OST when [cloud].enabled = true.
+        if cr_mismatch {
+            match write_with_retry(&cr_path, EMBEDDED_CLOUD_REDIRECT_DLL) {
+                Ok(_) => {
+                    items.push(DllStatusItem {
+                        name: "cloud_redirect.dll".to_string(),
+                        path: cr_path.to_string_lossy().to_string(),
+                        expected_hash: cr_expected.clone(),
+                        current_hash: Some(cr_expected.clone()),
+                        status: "updated".to_string(),
+                    });
+                }
+                Err(_) => {
+                    all_ok = false;
+                    items.push(DllStatusItem {
+                        name: "cloud_redirect.dll".to_string(),
+                        path: cr_path.to_string_lossy().to_string(),
+                        expected_hash: cr_expected,
+                        current_hash: cr_curr,
+                        status: "locked".to_string(),
+                    });
+                }
+            }
+        } else {
+            items.push(DllStatusItem {
+                name: "cloud_redirect.dll".to_string(),
+                path: cr_path.to_string_lossy().to_string(),
+                expected_hash: cr_expected,
+                current_hash: cr_curr,
+                status: "synced".to_string(),
+            });
+        }
+
+        if toml_mismatch {
             let _ = write_with_retry(&toml_path, EMBEDDED_TOML);
         }
     } else {
@@ -253,7 +330,21 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
             current_hash: xin_curr,
             status: "synced".to_string(),
         });
+        items.push(DllStatusItem {
+            name: "cloud_redirect.dll".to_string(),
+            path: cr_path.to_string_lossy().to_string(),
+            expected_hash: cr_expected,
+            current_hash: cr_curr,
+            status: "synced".to_string(),
+        });
     }
+
+    // CloudRedirect's own user config — writes %APPDATA%\CloudRedirect\config.json
+    // the first time only (never overwrites a user-tuned file). sync_achievements
+    // is OFF by default in CR 2.7.0, and without it OST's `CR_NotifyStatsStored`
+    // call becomes a no-op even though the DLL is loaded, so this is the piece
+    // that actually makes achievements flow through CloudRedirect.
+    ensure_cloud_redirect_user_config();
 
     // Dynamic pattern & signature resolution for Steam updates
     crate::steam_signature_resolver::ensure_signatures_resolved(&steam_path);
@@ -319,6 +410,7 @@ pub fn uninstall_opensteamtool_hook() -> Result<String, String> {
     let dwm_path = steam_path.join("dwmapi.dll");
     let xin_path = steam_path.join("xinput1_4.dll");
     let ost_path = steam_path.join("OpenSteamTool.dll");
+    let cr_path = steam_path.join("cloud_redirect.dll");
 
     if is_steam_running() {
         kill_steam();
@@ -336,6 +428,10 @@ pub fn uninstall_opensteamtool_hook() -> Result<String, String> {
     if ost_path.exists() {
         fs::remove_file(&ost_path).map_err(|e| format!("Impossible de supprimer OpenSteamTool.dll: {}", e))?;
         removed.push("OpenSteamTool.dll");
+    }
+    if cr_path.exists() {
+        fs::remove_file(&cr_path).map_err(|e| format!("Impossible de supprimer cloud_redirect.dll: {}", e))?;
+        removed.push("cloud_redirect.dll");
     }
 
     if removed.is_empty() {

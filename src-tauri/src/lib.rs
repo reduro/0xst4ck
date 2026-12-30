@@ -3,6 +3,7 @@ pub mod embedded;
 pub mod injection;
 pub mod mode_detect;
 pub mod photon_orchestrator;
+pub mod pe_scanner;
 pub mod steam_signature_resolver;
 pub mod loader;
 pub mod overlay_inject;
@@ -31,6 +32,18 @@ use uuid::Uuid;
 fn get_error_guide(lang: Option<String>) -> Result<guide::LauncherErrorGuide, String> {
     let language = lang.unwrap_or_else(|| "fr".to_string());
     Ok(guide::get_error_guide_data(&language))
+}
+
+#[tauri::command]
+fn export_diagnostic_json(payload: String) -> Result<String, String> {
+    let dir = dirs::document_dir()
+        .or_else(dirs::desktop_dir)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| "no writable output directory".to_string())?;
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let path = dir.join(format!("clemtout-diagnostic-{}.json", ts));
+    fs::write(&path, payload).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -584,6 +597,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            export_diagnostic_json,
             get_games,
             prune_uninstalled_steam_games,
             uninstall_steam_game,

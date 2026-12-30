@@ -4435,13 +4435,35 @@ export default function App() {
                         </button>
 
                         {diagnosticResults.length > 0 && !diagnosticRunning && (
-                          <button
-                            className="btn-toolbar"
-                            onClick={() => setDiagnosticResults([])}
-                          >
-                            <X size={14} />
-                            <span>Effacer</span>
-                          </button>
+                          <>
+                            <button
+                              className="btn-toolbar"
+                              onClick={async () => {
+                                try {
+                                  const payload = JSON.stringify({
+                                    generated_at: new Date().toISOString(),
+                                    launcher_version: updateInfo?.current_version ?? "unknown",
+                                    total: diagnosticResults.length,
+                                    results: diagnosticResults,
+                                  }, null, 2);
+                                  const path = await invoke<string>("export_diagnostic_json", { payload });
+                                  setToastNotice(`Diagnostic exporté : ${path}`);
+                                } catch (err) {
+                                  setToastNotice(`Export échoué : ${err}`);
+                                }
+                              }}
+                            >
+                              <Download size={14} />
+                              <span>Exporter JSON</span>
+                            </button>
+                            <button
+                              className="btn-toolbar"
+                              onClick={() => setDiagnosticResults([])}
+                            >
+                              <X size={14} />
+                              <span>Effacer</span>
+                            </button>
+                          </>
                         )}
                       </div>
 

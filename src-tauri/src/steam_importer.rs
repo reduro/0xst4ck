@@ -698,6 +698,153 @@ async fn fetch_fallback_lua(appid: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Write an appmanifest stub so Steam shows the lua'd game in library as
+/// "install needed". StateFlags=2 (UpdateRequired) survives Steam's integrity
+/// cleanup — unlike StateFlags=4 which gets deleted when SizeOnDisk doesn't
+/// match actual files. Leaves existing manifests alone so real installs stick.
+fn ensure_appmanifest_stub(steam_path: &Path, appid: &str, name_hint: Option<&str>) {
+    let acf_name = format!("appmanifest_{}.acf", appid);
+    let primary = steam_path.join("steamapps").join(&acf_name);
+    if primary.exists() { return; }
+
+    let game_name = name_hint
+        .map(|s| s.replace('"', "'").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("App {}", appid));
+    let installdir = game_name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect::<String>();
+
+    let content = format!(
+"\"AppState\"
+{{
+\t\"appid\"\t\t\"{appid}\"
+\t\"Universe\"\t\"1\"
+\t\"name\"\t\t\"{name}\"
+\t\"StateFlags\"\t\"2\"
+\t\"installdir\"\t\"{installdir}\"
+\t\"LastUpdated\"\t\"0\"
+\t\"SizeOnDisk\"\t\"0\"
+\t\"StagingSize\"\t\"0\"
+\t\"buildid\"\t\"0\"
+\t\"LastOwner\"\t\"0\"
+\t\"UpdateResult\"\t\"0\"
+\t\"BytesToDownload\"\t\"0\"
+\t\"BytesDownloaded\"\t\"0\"
+\t\"BytesToStage\"\t\"0\"
+\t\"BytesStaged\"\t\"0\"
+\t\"TargetBuildID\"\t\"0\"
+\t\"AutoUpdateBehavior\"\t\"0\"
+\t\"AllowOtherDownloadsWhileRunning\"\t\"0\"
+\t\"ScheduledAutoUpdate\"\t\"0\"
+}}
+", appid = appid, name = game_name, installdir = installdir);
+
+    if let Some(parent) = primary.parent() { let _ = fs::create_dir_all(parent); }
+    let _ = fs::write(&primary, content);
+}
+
+/// Fetch public manifest GIDs for every depot of an appid from api.steamcmd.net.
+/// Returns a map depot_id → gid. Empty on any network/parse failure so lua save
+/// still proceeds.
+async fn fetch_manifest_gids_steamcmd(appid: &str) -> std::collections::HashMap<u32, String> {
+    use std::collections::HashMap;
+    let mut gids: HashMap<u32, String> = HashMap::new();
+
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
+        Ok(c) => c,
+        Err(_) => return gids,
+    };
+
+    let url = format!("https://api.steamcmd.net/v1/info/{}", appid);
+    let json_val: serde_json::Value = match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json().await {
+            Ok(v) => v,
+            Err(_) => return gids,
+        },
+        _ => return gids,
+    };
+
+    let Some(depots) = json_val.pointer(&format!("/data/{}/depots", appid)).and_then(|v| v.as_object()) else {
+        return gids;
+    };
+
+    for (k, v) in depots {
+        let Ok(depot_id) = k.parse::<u32>() else { continue; };
+        if let Some(gid) = v.pointer("/manifests/public/gid").and_then(|g| g.as_str()) {
+            gids.insert(depot_id, gid.to_string());
+        }
+    }
+    gids
+}
+
+/// Extract every addappid(N, ...) call's N from a lua text. Used as the set of
+/// candidate appids to query steamcmd for GIDs.
+fn extract_addappids(lua_text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for raw in lua_text.lines() {
+        let line = raw.trim();
+        if !line.to_lowercase().starts_with("addappid") { continue; }
+        let Some(open) = line.find('(') else { continue; };
+        let rest = &line[open + 1..];
+        let first: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = first.parse::<u32>() {
+            if !out.contains(&n) { out.push(n); }
+        }
+    }
+    out
+}
+
+/// Strip any existing setmanifestid lines from lua text, then append new
+/// setmanifestid lines for every (depot, gid) pair we fetched. Returns the
+/// rewritten lua.
+fn inject_manifest_gids(lua_text: &str, gids: &std::collections::HashMap<u32, String>) -> String {
+    let stripped: Vec<&str> = lua_text
+        .lines()
+        .filter(|l| !l.trim().to_lowercase().starts_with("setmanifest"))
+        .collect();
+    let mut out = stripped.join("\n");
+    if gids.is_empty() { return out; }
+    if !out.ends_with('\n') { out.push('\n'); }
+    let mut keys: Vec<&u32> = gids.keys().collect();
+    keys.sort();
+    for depot in keys {
+        if let Some(gid) = gids.get(depot) {
+            out.push_str(&format!("setManifestid({},\"{}\")\n", depot, gid));
+        }
+    }
+    out
+}
+
+/// Fetch GIDs for every appid referenced by the lua and return the merged map.
+async fn fetch_all_gids_for_lua(lua_text: &str) -> std::collections::HashMap<u32, String> {
+    use std::collections::HashMap;
+    let mut all: HashMap<u32, String> = HashMap::new();
+    for appid in extract_addappids(lua_text) {
+        let partial = fetch_manifest_gids_steamcmd(&appid.to_string()).await;
+        for (d, g) in partial { all.entry(d).or_insert(g); }
+    }
+    all
+}
+
+/// Scan a lua text for the first `--Gamename ...` comment so the appmanifest gets
+/// a sensible display name instead of "App 3949040".
+fn extract_lua_game_name(lua_text: &str) -> Option<String> {
+    for raw in lua_text.lines() {
+        let line = raw.trim();
+        let lower = line.to_lowercase();
+        if let Some(rest) = lower.strip_prefix("--gamename") {
+            let idx = rest.len();
+            let name_part = &line[(line.len() - idx)..];
+            let name = name_part.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn save_lua_payload(bytes: &[u8], appid: &str, steam_path: &Path) -> Result<String, String> {
     let config_dir = steam_path.join("config");
     let lua_dir = config_dir.join("lua");

@@ -511,12 +511,31 @@ pub async fn get_game_achievements_summary(game_id: &str) -> Result<GameAchievem
     })
 }
 
-pub fn sync_achievement_to_steam(appid: &str, apiname: &str) -> Result<String, String> {
-    let tools = crate::loader::get_tools_dir();
-    let sync_exe = tools.join("steam_ach_sync.exe");
-    if !sync_exe.exists() {
-        return Err("steam_ach_sync.exe introuvable".to_string());
+/// Resolve the steam_ach_sync.exe location. The launcher extracts the fresh
+/// embedded copy to %LOCALAPPDATA%\Clemtout\runtime\<hash>\ — use that first,
+/// and also force appid_hook.dll to be extracted alongside it so
+/// steam_ach_sync.exe's `load_appid_hook()` finds it on the same path.
+///
+/// Falls back to `get_tools_dir()` for dev/manual setups. The runtime dir
+/// path is what we WANT in production: it's the only place guaranteed to
+/// have the launcher-generation binaries, not an unrelated older build.
+fn resolve_sync_exe() -> Option<std::path::PathBuf> {
+    let runtime = crate::embedded::extract_all().root;
+    let _ = crate::embedded::appid_hook_dll_path();
+    let candidate = runtime.join("steam_ach_sync.exe");
+    if candidate.exists() {
+        return Some(candidate);
     }
+    let tools = crate::loader::get_tools_dir();
+    let fallback = tools.join("steam_ach_sync.exe");
+    if fallback.exists() {
+        return Some(fallback);
+    }
+    None
+}
+
+pub fn sync_achievement_to_steam(appid: &str, apiname: &str) -> Result<String, String> {
+    let sync_exe = resolve_sync_exe().ok_or("steam_ach_sync.exe introuvable")?;
 
     let output = Command::new(&sync_exe)
         .arg(appid)
@@ -531,11 +550,7 @@ pub fn sync_achievement_to_steam(appid: &str, apiname: &str) -> Result<String, S
 }
 
 pub fn sync_all_achievements_to_steam(appid: &str, apinames: &[String]) -> Result<String, String> {
-    let tools = crate::loader::get_tools_dir();
-    let sync_exe = tools.join("steam_ach_sync.exe");
-    if !sync_exe.exists() {
-        return Err("steam_ach_sync.exe introuvable".to_string());
-    }
+    let sync_exe = resolve_sync_exe().ok_or("steam_ach_sync.exe introuvable")?;
 
     let mut cmd = Command::new(&sync_exe);
     cmd.arg(appid).arg("unlock_all");
@@ -553,11 +568,7 @@ pub fn sync_all_achievements_to_steam(appid: &str, apinames: &[String]) -> Resul
 }
 
 pub fn sync_clear_achievement_from_steam(appid: &str, apiname: &str) -> Result<String, String> {
-    let tools = crate::loader::get_tools_dir();
-    let sync_exe = tools.join("steam_ach_sync.exe");
-    if !sync_exe.exists() {
-        return Err("steam_ach_sync.exe introuvable".to_string());
-    }
+    let sync_exe = resolve_sync_exe().ok_or("steam_ach_sync.exe introuvable")?;
 
     let output = Command::new(&sync_exe)
         .arg(appid)
@@ -572,11 +583,7 @@ pub fn sync_clear_achievement_from_steam(appid: &str, apiname: &str) -> Result<S
 }
 
 pub fn sync_clear_all_from_steam(appid: &str, apinames: &[String]) -> Result<String, String> {
-    let tools = crate::loader::get_tools_dir();
-    let sync_exe = tools.join("steam_ach_sync.exe");
-    if !sync_exe.exists() {
-        return Err("steam_ach_sync.exe introuvable".to_string());
-    }
+    let sync_exe = resolve_sync_exe().ok_or("steam_ach_sync.exe introuvable")?;
 
     let mut cmd = Command::new(&sync_exe);
     cmd.arg(appid).arg("clear_all");
