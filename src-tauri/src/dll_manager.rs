@@ -6,19 +6,22 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use crate::steam_importer::detect_steam_install_path;
 
-pub static EMBEDDED_OPENSTEAMTOOL_DLL: &[u8] = include_bytes!("../tools/launchertools/OpenSteamTool.dll");
+// SteamDaddy v4.0.8 (Contrary-v2/SteamDaddy-Dll) — fork of OpenSteamTool with
+// multi-pattern signature scanner, remote-TOML signature cache, SEH crash fuse
+// on CheckAppOwnership, 15s watchdog that falls back to the original steamclient,
+// and CloudRedirect baked in (no separate cloud_redirect.dll needed).
+//
+// SteamDaddy reads `steamdaddy.toml` first and falls back to `opensteamtool.toml`,
+// so the existing server-selection logic in steam_importer.rs keeps working
+// unchanged.
+pub static EMBEDDED_STEAMDADDY_DLL: &[u8] = include_bytes!("../tools/launchertools/SteamDaddy.dll");
 pub static EMBEDDED_XINPUT_DLL: &[u8] = include_bytes!("../tools/launchertools/xinput1_4.dll");
 pub static EMBEDDED_TOML: &[u8] = include_bytes!("../tools/launchertools/opensteamtool.toml");
-// CloudRedirect (huanyuejue/CloudRedirect fork, v2.7.0) — third-party DLL that
-// OST loads at init when [cloud].enabled = true in opensteamtool.toml. It drives
-// stats sync + achievements + cloud saves for lua-added ("unlocked") games.
-pub static EMBEDDED_CLOUD_REDIRECT_DLL: &[u8] = include_bytes!("../tools/launchertools/cloud_redirect.dll");
 
-// CloudRedirect's own user config, read from %APPDATA%\CloudRedirect\config.json.
-// provider=local keeps everything on disk (no third-party cloud account needed).
-// sync_achievements/sync_playtime are the real switches that actually make CR
-// capture SetAchievement → StoreUserStats2 flows and serve them back to Steam's
-// Player.GetUserStats#1 reads so the overlay/library reflect the unlock.
+// SteamDaddy's embedded CloudRedirect reads %APPDATA%\CloudRedirect\config.json
+// just like the standalone cloud_redirect.dll it replaces. sync_achievements is
+// OFF in the defaults, so we seed it ON once so achievements flow through for
+// lua-added ("unlocked") games. Never overwrites a user-tuned file.
 const CLOUDREDIRECT_USER_CONFIG: &str = r#"{
   "provider": "local",
   "sync_achievements": true,
@@ -33,8 +36,6 @@ fn ensure_cloud_redirect_user_config() {
     };
     let cfg_dir = Path::new(&appdata).join("CloudRedirect");
     let cfg_path = cfg_dir.join("config.json");
-    // Only write the baseline config when none exists; never overwrite a user's
-    // own CloudRedirect setup (cloud provider, tokens, custom tweaks).
     if cfg_path.exists() {
         return;
     }
@@ -44,18 +45,10 @@ fn ensure_cloud_redirect_user_config() {
     let _ = fs::write(&cfg_path, CLOUDREDIRECT_USER_CONFIG);
 }
 
-// NOTE: dwmapi.dll was previously installed alongside xinput1_4.dll as a
-// second hook surface. Starting with the Steam Client build dated 2026-12-16,
-// Steam's updated anti-tampering shuts the client down (bootstrap exits with
-// a clean "Shutdown" line in logs/bootstrap_log.txt) as soon as a dwmapi.dll
-// is present in the Steam root folder — the client never even reaches the
-// SteamUI load, so OpenSteamTool is never given a chance to initialise.
-//
-// xinput1_4.dll is not touched by the new check and OST only needs one hook
-// to install all its detours, so we now install xinput1_4.dll only. The
-// file still lives in tools/launchertools for history, but it is no longer
-// embedded, and we actively purge any dwmapi.dll a previous launcher install
-// left behind.
+// Steam's anti-tampering (>= 2026-12-16) refuses to boot when a dwmapi.dll
+// proxy is present in the root folder. SteamDaddy ships a dwmapi.dll proxy too
+// but we stick with xinput1_4.dll which is not touched by the check. We purge
+// any dwmapi.dll on sight so an older install or manual copy doesn't kill Steam.
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -65,7 +58,7 @@ pub struct DllStatusItem {
     pub path: String,
     pub expected_hash: String,
     pub current_hash: Option<String>,
-    pub status: String, // "synced", "updated", "failed", "locked"
+    pub status: String, // "synced", "updated", "failed", "locked", "removed"
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -119,7 +112,6 @@ pub fn kill_steam() {
 const DETACHED_PROCESS: u32 = 0x00000008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
-/// Spawn Steam detached from our process so it survives the launcher.
 pub fn start_steam() -> bool {
     let steam_path = detect_steam_install_path();
     let steam_exe = steam_path.join("steam.exe");
@@ -133,7 +125,6 @@ pub fn start_steam() -> bool {
         .is_ok()
 }
 
-/// Make sure Steam is running (no-op if it already is).
 pub fn ensure_steam_running() -> bool {
     if is_steam_running() {
         return true;
@@ -141,21 +132,16 @@ pub fn ensure_steam_running() -> bool {
     start_steam()
 }
 
-
 pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     let steam_path = detect_steam_install_path();
     let mut items = Vec::new();
     let mut all_ok = true;
 
-    // Check OpenSteamTool files in Steam folder
-    let ost_path = steam_path.join("OpenSteamTool.dll");
-    let ost_expected = compute_sha256(EMBEDDED_OPENSTEAMTOOL_DLL);
-    let ost_curr = compute_file_sha256(&ost_path);
-    let ost_mismatch = ost_curr.as_deref() != Some(&ost_expected);
+    let sd_path = steam_path.join("SteamDaddy.dll");
+    let sd_expected = compute_sha256(EMBEDDED_STEAMDADDY_DLL);
+    let sd_curr = compute_file_sha256(&sd_path);
+    let sd_mismatch = sd_curr.as_deref() != Some(&sd_expected);
 
-    // Steam anti-tampering (>= 2026-12-16) refuses to boot when dwmapi.dll is
-    // present in the root folder. Purge it on sight — we only use xinput1_4.dll
-    // as the hook surface now.
     let dwm_path = steam_path.join("dwmapi.dll");
     let dwm_stale = dwm_path.exists();
 
@@ -164,69 +150,83 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
     let xin_curr = compute_file_sha256(&xin_path);
     let xin_mismatch = xin_curr.as_deref() != Some(&xin_expected);
 
-    let cr_path = steam_path.join("cloud_redirect.dll");
-    let cr_expected = compute_sha256(EMBEDDED_CLOUD_REDIRECT_DLL);
-    let cr_curr = compute_file_sha256(&cr_path);
-    let cr_mismatch = cr_curr.as_deref() != Some(&cr_expected);
+    // Legacy OpenSteamTool.dll / cloud_redirect.dll from previous launcher
+    // versions — purge on sight so SteamDaddy is the only hook in play.
+    let legacy_ost_path = steam_path.join("OpenSteamTool.dll");
+    let legacy_ost_stale = legacy_ost_path.exists();
+    let legacy_cr_path = steam_path.join("cloud_redirect.dll");
+    let legacy_cr_stale = legacy_cr_path.exists();
+    let legacy_winmm_path = steam_path.join("winmm.dll");
+    let legacy_winmm_stale = legacy_winmm_path.exists();
 
     let toml_path = steam_path.join("opensteamtool.toml");
     let toml_missing = !toml_path.exists();
-    // Always re-sync the TOML when the embedded copy changes so a stale
-    // enabled=false on disk doesn't keep CloudRedirect disabled after an update.
     let toml_curr = compute_file_sha256(&toml_path);
     let toml_expected = compute_sha256(EMBEDDED_TOML);
     let toml_mismatch = toml_missing || toml_curr.as_deref() != Some(&toml_expected);
 
-    let needs_steam_update = ost_mismatch || dwm_stale || xin_mismatch || cr_mismatch || toml_mismatch;
+    let needs_steam_update = sd_mismatch
+        || dwm_stale
+        || xin_mismatch
+        || legacy_ost_stale
+        || legacy_cr_stale
+        || legacy_winmm_stale
+        || toml_mismatch;
 
-    // If any Steam DLL is missing or mismatched, close Steam if running and update.
-    // Track whether Steam was running so we can bring it back up after the swap.
     let steam_was_running = needs_steam_update && is_steam_running();
     if needs_steam_update {
         if steam_was_running {
             kill_steam();
         }
 
-        // OpenSteamTool.dll
-        if ost_mismatch {
-            match write_with_retry(&ost_path, EMBEDDED_OPENSTEAMTOOL_DLL) {
+        // SteamDaddy.dll
+        if sd_mismatch {
+            match write_with_retry(&sd_path, EMBEDDED_STEAMDADDY_DLL) {
                 Ok(_) => {
                     items.push(DllStatusItem {
-                        name: "OpenSteamTool.dll".to_string(),
-                        path: ost_path.to_string_lossy().to_string(),
-                        expected_hash: ost_expected.clone(),
-                        current_hash: Some(ost_expected.clone()),
+                        name: "SteamDaddy.dll".to_string(),
+                        path: sd_path.to_string_lossy().to_string(),
+                        expected_hash: sd_expected.clone(),
+                        current_hash: Some(sd_expected.clone()),
                         status: "updated".to_string(),
                     });
                 }
                 Err(_) => {
                     all_ok = false;
                     items.push(DllStatusItem {
-                        name: "OpenSteamTool.dll".to_string(),
-                        path: ost_path.to_string_lossy().to_string(),
-                        expected_hash: ost_expected,
-                        current_hash: ost_curr,
+                        name: "SteamDaddy.dll".to_string(),
+                        path: sd_path.to_string_lossy().to_string(),
+                        expected_hash: sd_expected,
+                        current_hash: sd_curr,
                         status: "locked".to_string(),
                     });
                 }
             }
         } else {
             items.push(DllStatusItem {
-                name: "OpenSteamTool.dll".to_string(),
-                path: ost_path.to_string_lossy().to_string(),
-                expected_hash: ost_expected,
-                current_hash: ost_curr,
+                name: "SteamDaddy.dll".to_string(),
+                path: sd_path.to_string_lossy().to_string(),
+                expected_hash: sd_expected,
+                current_hash: sd_curr,
                 status: "synced".to_string(),
             });
         }
 
-        // dwmapi.dll: never install, actively purge if present (post-16/12 Steam shuts down on it).
-        if dwm_stale {
-            match fs::remove_file(&dwm_path) {
+        // Purge stale proxies and legacy files
+        for (name, path, stale) in [
+            ("dwmapi.dll", &dwm_path, dwm_stale),
+            ("OpenSteamTool.dll", &legacy_ost_path, legacy_ost_stale),
+            ("cloud_redirect.dll", &legacy_cr_path, legacy_cr_stale),
+            ("winmm.dll", &legacy_winmm_path, legacy_winmm_stale),
+        ] {
+            if !stale {
+                continue;
+            }
+            match fs::remove_file(path) {
                 Ok(_) => {
                     items.push(DllStatusItem {
-                        name: "dwmapi.dll".to_string(),
-                        path: dwm_path.to_string_lossy().to_string(),
+                        name: name.to_string(),
+                        path: path.to_string_lossy().to_string(),
                         expected_hash: String::new(),
                         current_hash: None,
                         status: "removed".to_string(),
@@ -235,17 +235,17 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
                 Err(_) => {
                     all_ok = false;
                     items.push(DllStatusItem {
-                        name: "dwmapi.dll".to_string(),
-                        path: dwm_path.to_string_lossy().to_string(),
+                        name: name.to_string(),
+                        path: path.to_string_lossy().to_string(),
                         expected_hash: String::new(),
-                        current_hash: compute_file_sha256(&dwm_path),
+                        current_hash: compute_file_sha256(path),
                         status: "locked".to_string(),
                     });
                 }
             }
         }
 
-        // xinput1_4.dll
+        // xinput1_4.dll (SteamDaddy proxy)
         if xin_mismatch {
             match write_with_retry(&xin_path, EMBEDDED_XINPUT_DLL) {
                 Ok(_) => {
@@ -278,49 +278,16 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
             });
         }
 
-        // cloud_redirect.dll — hosted by OST when [cloud].enabled = true.
-        if cr_mismatch {
-            match write_with_retry(&cr_path, EMBEDDED_CLOUD_REDIRECT_DLL) {
-                Ok(_) => {
-                    items.push(DllStatusItem {
-                        name: "cloud_redirect.dll".to_string(),
-                        path: cr_path.to_string_lossy().to_string(),
-                        expected_hash: cr_expected.clone(),
-                        current_hash: Some(cr_expected.clone()),
-                        status: "updated".to_string(),
-                    });
-                }
-                Err(_) => {
-                    all_ok = false;
-                    items.push(DllStatusItem {
-                        name: "cloud_redirect.dll".to_string(),
-                        path: cr_path.to_string_lossy().to_string(),
-                        expected_hash: cr_expected,
-                        current_hash: cr_curr,
-                        status: "locked".to_string(),
-                    });
-                }
-            }
-        } else {
-            items.push(DllStatusItem {
-                name: "cloud_redirect.dll".to_string(),
-                path: cr_path.to_string_lossy().to_string(),
-                expected_hash: cr_expected,
-                current_hash: cr_curr,
-                status: "synced".to_string(),
-            });
-        }
-
         if toml_mismatch {
             let _ = write_with_retry(&toml_path, EMBEDDED_TOML);
         }
     } else {
-        // All files exist and match hashes, no stale dwmapi: DO NOT TOUCH STEAM AT ALL!
+        // Everything synced and no legacy files: do not touch Steam.
         items.push(DllStatusItem {
-            name: "OpenSteamTool.dll".to_string(),
-            path: ost_path.to_string_lossy().to_string(),
-            expected_hash: ost_expected,
-            current_hash: ost_curr,
+            name: "SteamDaddy.dll".to_string(),
+            path: sd_path.to_string_lossy().to_string(),
+            expected_hash: sd_expected,
+            current_hash: sd_curr,
             status: "synced".to_string(),
         });
         items.push(DllStatusItem {
@@ -330,26 +297,12 @@ pub fn verify_and_sync_all_dlls() -> DllSyncResult {
             current_hash: xin_curr,
             status: "synced".to_string(),
         });
-        items.push(DllStatusItem {
-            name: "cloud_redirect.dll".to_string(),
-            path: cr_path.to_string_lossy().to_string(),
-            expected_hash: cr_expected,
-            current_hash: cr_curr,
-            status: "synced".to_string(),
-        });
     }
 
-    // CloudRedirect's own user config — writes %APPDATA%\CloudRedirect\config.json
-    // the first time only (never overwrites a user-tuned file). sync_achievements
-    // is OFF by default in CR 2.7.0, and without it OST's `CR_NotifyStatsStored`
-    // call becomes a no-op even though the DLL is loaded, so this is the piece
-    // that actually makes achievements flow through CloudRedirect.
     ensure_cloud_redirect_user_config();
 
-    // Dynamic pattern & signature resolution for Steam updates
     crate::steam_signature_resolver::ensure_signatures_resolved(&steam_path);
 
-    // If we killed Steam to swap its DLLs, bring it back up now.
     if steam_was_running && all_ok {
         let _ = start_steam();
     }
@@ -380,13 +333,13 @@ pub fn get_opensteamtool_hook_status() -> OpenSteamToolStatus {
     let steam_path = detect_steam_install_path();
     let dwm_path = steam_path.join("dwmapi.dll");
     let xin_path = steam_path.join("xinput1_4.dll");
-    let ost_path = steam_path.join("OpenSteamTool.dll");
+    let sd_path = steam_path.join("SteamDaddy.dll");
 
     let has_dwm = dwm_path.exists();
     let has_xin = xin_path.exists();
-    let has_ost = ost_path.exists();
+    let has_sd = sd_path.exists();
 
-    let installed = (has_dwm || has_xin) && has_ost;
+    let installed = (has_dwm || has_xin) && has_sd;
     let hook_type = match (has_dwm, has_xin) {
         (true, true) => "both",
         (true, false) => "dwmapi",
@@ -394,7 +347,7 @@ pub fn get_opensteamtool_hook_status() -> OpenSteamToolStatus {
         (false, false) => "none",
     }.to_string();
 
-    let dll_hash = compute_file_sha256(&ost_path);
+    let dll_hash = compute_file_sha256(&sd_path);
 
     OpenSteamToolStatus {
         installed,
@@ -407,35 +360,29 @@ pub fn get_opensteamtool_hook_status() -> OpenSteamToolStatus {
 
 pub fn uninstall_opensteamtool_hook() -> Result<String, String> {
     let steam_path = detect_steam_install_path();
-    let dwm_path = steam_path.join("dwmapi.dll");
-    let xin_path = steam_path.join("xinput1_4.dll");
-    let ost_path = steam_path.join("OpenSteamTool.dll");
-    let cr_path = steam_path.join("cloud_redirect.dll");
+    let paths: Vec<(&str, std::path::PathBuf)> = vec![
+        ("dwmapi.dll", steam_path.join("dwmapi.dll")),
+        ("xinput1_4.dll", steam_path.join("xinput1_4.dll")),
+        ("winmm.dll", steam_path.join("winmm.dll")),
+        ("SteamDaddy.dll", steam_path.join("SteamDaddy.dll")),
+        ("OpenSteamTool.dll", steam_path.join("OpenSteamTool.dll")),
+        ("cloud_redirect.dll", steam_path.join("cloud_redirect.dll")),
+    ];
 
     if is_steam_running() {
         kill_steam();
     }
 
     let mut removed = Vec::new();
-    if dwm_path.exists() {
-        fs::remove_file(&dwm_path).map_err(|e| format!("Impossible de supprimer dwmapi.dll: {}", e))?;
-        removed.push("dwmapi.dll");
-    }
-    if xin_path.exists() {
-        fs::remove_file(&xin_path).map_err(|e| format!("Impossible de supprimer xinput1_4.dll: {}", e))?;
-        removed.push("xinput1_4.dll");
-    }
-    if ost_path.exists() {
-        fs::remove_file(&ost_path).map_err(|e| format!("Impossible de supprimer OpenSteamTool.dll: {}", e))?;
-        removed.push("OpenSteamTool.dll");
-    }
-    if cr_path.exists() {
-        fs::remove_file(&cr_path).map_err(|e| format!("Impossible de supprimer cloud_redirect.dll: {}", e))?;
-        removed.push("cloud_redirect.dll");
+    for (name, p) in &paths {
+        if p.exists() {
+            fs::remove_file(p).map_err(|e| format!("Impossible de supprimer {}: {}", name, e))?;
+            removed.push(*name);
+        }
     }
 
     if removed.is_empty() {
-        Ok("Aucun hook OpenSteamTool n'était présent dans le répertoire Steam.".to_string())
+        Ok("Aucun hook SteamDaddy n'était présent dans le répertoire Steam.".to_string())
     } else {
         Ok(format!("Hook désinstallé avec succès (supprimé : {}). Steam est revenu à l'état vanilla.", removed.join(", ")))
     }
